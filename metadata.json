@@ -1,0 +1,6 @@
+{
+  "name": "PMS Academy",
+  "description": "PMS Academy — Learn Today, Lead Tomorrow. Career-focused technical courses, real student project portfolios, success stories, and online admission.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

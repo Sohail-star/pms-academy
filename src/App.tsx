@@ -2,10 +2,13 @@ import { useEffect } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { Footer } from './components/Footer';
 import { Navbar } from './components/Navbar';
+import { SiteMetaSync } from './components/SiteMetaSync';
 import { WhatsAppFloatingButton } from './components/WhatsAppFloatingButton';
 import { AcademyProvider } from './context/AcademyContext';
+import { ThemeProvider } from './context/ThemeContext';
 import { AboutPage } from './pages/AboutPage';
 import { AdminDashboardPage } from './pages/AdminDashboardPage';
+import { AdminLoginPage } from './pages/AdminLoginPage';
 import { AdmissionPage } from './pages/AdmissionPage';
 import { ContactPage } from './pages/ContactPage';
 import { CourseDetailsPage } from './pages/CourseDetailsPage';
@@ -28,7 +31,8 @@ function AppShell() {
   const isAdminRoute = pathname.startsWith('/admin');
 
   return (
-    <div className="min-h-screen flex flex-col bg-white text-[#173B63]">
+    <div className="min-h-screen flex flex-col bg-white text-[#173B63] dark:bg-[#0B1320] dark:text-slate-100 transition-colors duration-200">
+      <SiteMetaSync />
       <ScrollToTop />
       {!isAdminRoute && <Navbar />}
       <main className="flex-1">
@@ -42,7 +46,10 @@ function AppShell() {
           <Route path="/about" element={<AboutPage />} />
           <Route path="/admission" element={<AdmissionPage />} />
           <Route path="/contact" element={<ContactPage />} />
+          <Route path="/admin/login" element={<AdminLoginPage />} />
           <Route path="/admin" element={<AdminDashboardPage />} />
+          <Route path="/super-admin/login" element={<Navigate to="/admin/login" replace />} />
+          <Route path="/super-admin" element={<Navigate to="/admin" replace />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>
@@ -54,10 +61,12 @@ function AppShell() {
 
 export default function App() {
   return (
-    <AcademyProvider>
-      <BrowserRouter>
-        <AppShell />
-      </BrowserRouter>
-    </AcademyProvider>
+    <ThemeProvider>
+      <AcademyProvider>
+        <BrowserRouter>
+          <AppShell />
+        </BrowserRouter>
+      </AcademyProvider>
+    </ThemeProvider>
   );
 }

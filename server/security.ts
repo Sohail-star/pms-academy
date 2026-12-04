@@ -160,6 +160,40 @@ export function resetAuthRateLimit(ip: string): void {
   authAttempts.delete(ip);
 }
 
+const publicSubmissions = new Map<string, RateEntry>();
+const PUBLIC_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
+const PUBLIC_MAX_SUBMISSIONS = 15;
+
+export function checkPublicRateLimit(
+  ip: string,
+  bucket: 'admissions' | 'reviews' | 'contact'
+): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const cutoff = now - PUBLIC_WINDOW_MS;
+  const key = `${bucket}:${ip}`;
+
+  if (publicSubmissions.size > 500) {
+    for (const [k, entry] of publicSubmissions.entries()) {
+      entry.timestamps = entry.timestamps.filter((t) => t > cutoff);
+      if (entry.timestamps.length === 0) publicSubmissions.delete(k);
+    }
+  }
+
+  const entry = publicSubmissions.get(key) || { timestamps: [] };
+  entry.timestamps = entry.timestamps.filter((t) => t > cutoff);
+
+  if (entry.timestamps.length >= PUBLIC_MAX_SUBMISSIONS) {
+    const oldest = entry.timestamps[0];
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + PUBLIC_WINDOW_MS - now) / 1000));
+    publicSubmissions.set(key, entry);
+    return { allowed: false, retryAfterSec };
+  }
+
+  entry.timestamps.push(now);
+  publicSubmissions.set(key, entry);
+  return { allowed: true, retryAfterSec: 0 };
+}
+
 // Verify Origin / Referer and custom X-Requested-With header on state-changing admin routes
 export function verifyCsrf(req: Request): boolean {
   const xRequestedWith = req.get('x-requested-with');
@@ -167,19 +201,29 @@ export function verifyCsrf(req: Request): boolean {
     return false;
   }
 
+  const forwardedHost = req.get('x-forwarded-host')?.split(',')[0].trim().toLowerCase();
+  const host = (forwardedHost || req.get('host') || '').toLowerCase();
+
   const origin = req.get('origin');
   if (origin) {
     try {
       const originHost = new URL(origin).host.toLowerCase();
-      const forwardedHost = req.get('x-forwarded-host')?.split(',')[0].trim().toLowerCase();
-      const host = (forwardedHost || req.get('host') || '').toLowerCase();
-      if (!host || originHost !== host) {
-        return false;
-      }
+      return Boolean(host && originHost === host);
     } catch {
       return false;
     }
   }
+
+  const referer = req.get('referer');
+  if (referer) {
+    try {
+      const refererHost = new URL(referer).host.toLowerCase();
+      return Boolean(host && refererHost === host);
+    } catch {
+      return false;
+    }
+  }
+
   return true;
 }
 

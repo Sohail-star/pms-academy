@@ -7,6 +7,7 @@ import {
   SESSION_COOKIE_NAME,
   SESSION_TTL_MS,
   checkAuthRateLimit,
+  checkPublicRateLimit,
   clearSessionCookie,
   createSessionToken,
   detectImageExtension,
@@ -21,11 +22,31 @@ import {
   parseCookies,
   resetAuthRateLimit,
   setSessionCookie,
-  slugify,
   verifyCsrf,
   verifyPassword,
 } from './server/security.ts';
-import { UPLOAD_DIR, mutateStore, readStore } from './server/store.ts';
+import { UPLOAD_DIR, checkDatabaseHealth, mutateStore, readStore } from './server/store.ts';
+import {
+  ADMISSION_STATUSES,
+  AVATAR_TONES,
+  COURSE_FORMATS,
+  COURSE_LEVELS,
+  COURSE_VISUAL_THEMES,
+  GALLERY_CATEGORIES,
+  HOMEPAGE_SECTION_KEYS,
+  PROJECT_CATEGORIES,
+  PROJECT_VISUAL_SCHEMES,
+  REVIEW_STATUSES,
+  WEBSITE_CONTROL_KEYS,
+  buildPublicBootstrapPayload,
+  buildPublicContactPayload,
+  escapeCsvCell,
+  generateAdmissionReferenceCode,
+  isOneOf,
+  isPlainObject,
+  safeSlug,
+  sanitizeString,
+} from './server/validators.ts';
 import type {
   AboutAchievement,
   AboutContent,
@@ -35,7 +56,6 @@ import type {
   GalleryItem,
   HomepageContent,
   HomepageSectionConfig,
-  HomepageSectionKey,
   NavLinkConfig,
   ReviewModerationStatus,
   SiteSettings,
@@ -50,17 +70,6 @@ interface AdminRequest extends Request {
   adminEmail?: string;
   sessionTokenHash?: string;
 }
-
-const VALID_ADMISSION_STATUSES: AdmissionStatus[] = [
-  'Pending Review',
-  'Contacted',
-  'Approved',
-  'Rejected',
-  'Enrolled',
-  'Archived',
-];
-
-const VALID_REVIEW_STATUSES: ReviewModerationStatus[] = ['pending', 'approved', 'rejected'];
 
 async function requireAdmin(req: AdminRequest, res: Response, next: NextFunction): Promise<void> {
   try {
@@ -97,9 +106,12 @@ function requireCsrf(req: Request, res: Response, next: NextFunction): void {
   next();
 }
 
-function sanitizeString(value: unknown, maxLen = 2000): string {
-  if (typeof value !== 'string') return '';
-  return value.trim().slice(0, maxLen);
+function requireJsonObjectBody(req: Request, res: Response, next: NextFunction): void {
+  if (!isPlainObject(req.body)) {
+    res.status(400).json({ error: 'Request body must be a JSON object.' });
+    return;
+  }
+  next();
 }
 
 async function startServer(): Promise<void> {
@@ -119,8 +131,10 @@ async function startServer(): Promise<void> {
   app.use('/api/admin/upload', express.json({ limit: '6mb' }));
   app.use(express.json({ limit: '1mb' }));
 
-  // Ensure uploads dir exists and serve uploaded screenshots/gallery assets safely
+  // Ensure SQLite DB and uploads dir initialize cleanly on boot
+  await checkDatabaseHealth();
   await fs.mkdir(UPLOAD_DIR, { recursive: true });
+
   app.use(
     '/uploads',
     express.static(UPLOAD_DIR, {
@@ -133,37 +147,226 @@ async function startServer(): Promise<void> {
     })
   );
 
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+  // Return clean 404 JSON instead of 500 when a requested /uploads asset does not exist
+  app.use('/uploads', (err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    const httpErr = err as { status?: number; statusCode?: number; code?: string };
+    if (httpErr?.status === 404 || httpErr?.statusCode === 404 || httpErr?.code === 'ENOENT') {
+      res.status(404).json({ error: 'Uploaded file not found.' });
+      return;
+    }
+    next(err);
   });
 
   // =========================================================================
-  // PUBLIC API ENDPOINTS
+  // HEALTH & DATABASE CONNECTIVITY ENDPOINT
+  // =========================================================================
+  app.get('/api/health', async (_req, res) => {
+    try {
+      const dbStatus = await checkDatabaseHealth();
+      if (!dbStatus.ok) {
+        res.status(503).json({ ok: false, error: 'Database connectivity check failed.' });
+        return;
+      }
+      res.json(dbStatus);
+    } catch {
+      res.status(503).json({ ok: false, error: 'Database unavailable.' });
+    }
+  });
+
+  // =========================================================================
+  // PUBLIC API ENDPOINTS (WEBSITE CONTROLS & PUBLISHED FILTERING ENFORCED)
   // =========================================================================
   app.get('/api/public/bootstrap', async (_req, res, next) => {
     try {
       const store = await readStore();
+      res.json(buildPublicBootstrapPayload(store));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/public/courses', async (req, res, next) => {
+    try {
+      const store = await readStore();
+      if (!store.siteSettings.controls.showCoursesSection) {
+        res.json([]);
+        return;
+      }
+      const category = sanitizeString(req.query.category, 80);
+      const level = sanitizeString(req.query.level, 40);
+      const query = sanitizeString(req.query.q, 120).toLowerCase();
+      const featuredOnly = req.query.featured === 'true';
+
+      const items = store.courses.filter((c) => {
+        if (!c.published) return false;
+        if (category && category !== 'All' && c.category !== category) return false;
+        if (level && level !== 'All' && c.level !== level) return false;
+        if (featuredOnly && !c.featured) return false;
+        if (
+          query &&
+          !c.title.toLowerCase().includes(query) &&
+          !c.shortDescription.toLowerCase().includes(query) &&
+          !c.category.toLowerCase().includes(query)
+        ) {
+          return false;
+        }
+        return true;
+      });
+      res.json(items);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/public/courses/:slug', async (req, res, next) => {
+    try {
+      const store = await readStore();
+      if (!store.siteSettings.controls.showCoursesSection) {
+        res.status(404).json({ error: 'Courses section is currently hidden.' });
+        return;
+      }
+      const slugOrId = sanitizeString(req.params.slug, 180);
+      const course = store.courses.find(
+        (c) => c.published && (c.slug === slugOrId || c.id === slugOrId)
+      );
+      if (!course) {
+        res.status(404).json({ error: 'Course not found.' });
+        return;
+      }
+      res.json(course);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/public/stories', async (req, res, next) => {
+    try {
+      const store = await readStore();
+      if (!store.siteSettings.controls.showSuccessStoriesSection) {
+        res.json([]);
+        return;
+      }
+      const featuredOnly = req.query.featured === 'true';
+      res.json(
+        store.stories.filter((s) => s.published && (!featuredOnly || Boolean(s.featured)))
+      );
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/public/projects', async (req, res, next) => {
+    try {
+      const store = await readStore();
+      if (!store.siteSettings.controls.showStudentProjectsSection) {
+        res.json([]);
+        return;
+      }
+      const category = sanitizeString(req.query.category, 80);
+      const featuredOnly = req.query.featured === 'true';
+      res.json(
+        store.projects.filter((p) => {
+          if (!p.published) return false;
+          if (category && category !== 'All' && p.category !== category) return false;
+          if (featuredOnly && !p.featured) return false;
+          return true;
+        })
+      );
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/public/reviews', async (req, res, next) => {
+    try {
+      const store = await readStore();
+      if (!store.siteSettings.controls.showReviewsSection) {
+        res.json([]);
+        return;
+      }
+      const featuredOnly = req.query.featured === 'true';
+      res.json(
+        store.reviews.filter(
+          (r) => r.published && r.status === 'approved' && (!featuredOnly || Boolean(r.featured))
+        )
+      );
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/public/gallery', async (req, res, next) => {
+    try {
+      const store = await readStore();
+      if (!store.siteSettings.controls.showGallerySection) {
+        res.json([]);
+        return;
+      }
+      const category = sanitizeString(req.query.category, 60);
+      res.json(
+        store.gallery.filter((g) => g.published && (!category || category === 'All' || g.category === category))
+      );
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/public/homepage', async (_req, res, next) => {
+    try {
+      const store = await readStore();
+      res.json(store.homepageContent);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/public/about', async (_req, res, next) => {
+    try {
+      const store = await readStore();
       res.json({
-        courses: store.courses.filter((c) => c.published),
-        stories: store.stories.filter((s) => s.published),
-        projects: store.projects.filter((p) => p.published),
-        reviews: store.reviews.filter((r) => r.published && r.status !== 'rejected'),
-        gallery: store.gallery.filter((g) => g.published),
-        homepageContent: store.homepageContent,
-        aboutContent: {
-          ...store.aboutContent,
-          teamMembers: store.aboutContent.teamMembers.filter((m) => m.published),
+        ...store.aboutContent,
+        teamMembers: store.aboutContent.teamMembers.filter((m) => m.published),
+        sectionVisibility: {
+          ...store.aboutContent.sectionVisibility,
+          showGallery:
+            store.aboutContent.sectionVisibility.showGallery &&
+            store.siteSettings.controls.showGallerySection,
         },
-        siteSettings: store.siteSettings,
       });
     } catch (err) {
       next(err);
     }
   });
 
-  app.post('/api/public/admissions', async (req, res, next) => {
+  app.get('/api/public/contact', async (_req, res, next) => {
     try {
-      const body = (req.body || {}) as Record<string, unknown>;
+      const store = await readStore();
+      res.json(buildPublicContactPayload(store.siteSettings));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/public/controls', async (_req, res, next) => {
+    try {
+      const store = await readStore();
+      res.json(store.siteSettings.controls);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/public/admissions', requireJsonObjectBody, async (req, res, next) => {
+    try {
+      const ip = getClientIp(req);
+      const limit = checkPublicRateLimit(ip, 'admissions');
+      if (!limit.allowed) {
+        res.setHeader('Retry-After', String(limit.retryAfterSec));
+        res.status(429).json({ error: 'Too many admission submissions. Please wait a few minutes and try again.' });
+        return;
+      }
+
+      const body = req.body as Record<string, unknown>;
       const fullName = sanitizeString(body.fullName, 120);
       const fatherName = sanitizeString(body.fatherName, 120);
       const whatsappNumber = sanitizeString(body.whatsappNumber, 30);
@@ -191,16 +394,17 @@ async function startServer(): Promise<void> {
       }
 
       const created = await mutateStore((store) => {
-        if (!store.siteSettings.controls.showAdmissionForm) {
+        if (!store.siteSettings.controls.showAdmissionForm || !store.siteSettings.admissionsOpen) {
           return 'disabled' as const;
         }
         const course = store.courses.find((c) => c.id === courseId && c.published);
         if (!course) {
           return null;
         }
+        const existingCodes = new Set(store.admissions.map((a) => a.referenceCode));
         const record: AdmissionApplication = {
           id: `adm-${crypto.randomUUID().slice(0, 8)}`,
-          referenceCode: `PMS-2026-${Math.floor(1050 + Math.random() * 8900)}`,
+          referenceCode: generateAdmissionReferenceCode(existingCodes),
           fullName,
           fatherName,
           whatsappNumber,
@@ -234,9 +438,17 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/public/reviews', async (req, res, next) => {
+  app.post('/api/public/reviews', requireJsonObjectBody, async (req, res, next) => {
     try {
-      const body = (req.body || {}) as Record<string, unknown>;
+      const ip = getClientIp(req);
+      const limit = checkPublicRateLimit(ip, 'reviews');
+      if (!limit.allowed) {
+        res.setHeader('Retry-After', String(limit.retryAfterSec));
+        res.status(429).json({ error: 'Too many review submissions. Please try again later.' });
+        return;
+      }
+
+      const body = req.body as Record<string, unknown>;
       const studentName = sanitizeString(body.studentName, 120);
       const courseName = sanitizeString(body.courseName, 140) || 'Academy Student';
       const reviewText = sanitizeString(body.reviewText, 1200);
@@ -287,9 +499,17 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/public/contact', async (req, res, next) => {
+  app.post('/api/public/contact', requireJsonObjectBody, async (req, res, next) => {
     try {
-      const body = (req.body || {}) as Record<string, unknown>;
+      const ip = getClientIp(req);
+      const limit = checkPublicRateLimit(ip, 'contact');
+      if (!limit.allowed) {
+        res.setHeader('Retry-After', String(limit.retryAfterSec));
+        res.status(429).json({ error: 'Too many inquiries sent. Please try again in a few minutes.' });
+        return;
+      }
+
+      const body = req.body as Record<string, unknown>;
       const name = sanitizeString(body.name, 120);
       const email = sanitizeString(body.email, 160).toLowerCase();
       const subject = sanitizeString(body.subject, 160) || 'General Inquiry';
@@ -368,7 +588,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/admin/auth/setup', requireCsrf, async (req, res, next) => {
+  app.post('/api/admin/auth/setup', requireCsrf, requireJsonObjectBody, async (req, res, next) => {
     try {
       const ip = getClientIp(req);
       const limit = checkAuthRateLimit(ip);
@@ -378,7 +598,7 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const body = (req.body || {}) as Record<string, unknown>;
+      const body = req.body as Record<string, unknown>;
       const email = sanitizeString(body.email, 160).toLowerCase();
       const password = typeof body.password === 'string' ? body.password : '';
 
@@ -429,7 +649,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/admin/auth/login', requireCsrf, async (req, res, next) => {
+  app.post('/api/admin/auth/login', requireCsrf, requireJsonObjectBody, async (req, res, next) => {
     try {
       const ip = getClientIp(req);
       const limit = checkAuthRateLimit(ip);
@@ -439,7 +659,7 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const body = (req.body || {}) as Record<string, unknown>;
+      const body = req.body as Record<string, unknown>;
       const email = sanitizeString(body.email, 160).toLowerCase();
       const password = typeof body.password === 'string' ? body.password : '';
 
@@ -502,9 +722,9 @@ async function startServer(): Promise<void> {
     res.json({ authenticated: true, email: req.adminEmail });
   });
 
-  app.post('/api/admin/auth/password', requireAdmin, requireCsrf, async (req: AdminRequest, res, next) => {
+  app.post('/api/admin/auth/password', requireAdmin, requireCsrf, requireJsonObjectBody, async (req: AdminRequest, res, next) => {
     try {
-      const body = (req.body || {}) as Record<string, unknown>;
+      const body = req.body as Record<string, unknown>;
       const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
       const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
 
@@ -559,10 +779,10 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Secure image upload for project screenshots & gallery items
-  app.post('/api/admin/upload', requireAdmin, requireCsrf, async (req, res, next) => {
+  // Secure image upload & safe uploaded asset cleanup
+  app.post('/api/admin/upload', requireAdmin, requireCsrf, requireJsonObjectBody, async (req, res, next) => {
     try {
-      const body = (req.body || {}) as Record<string, unknown>;
+      const body = req.body as Record<string, unknown>;
       const rawData = typeof body.dataBase64 === 'string' ? body.dataBase64 : '';
       if (!rawData) {
         res.status(400).json({ error: 'Image data payload is required.' });
@@ -591,16 +811,70 @@ async function startServer(): Promise<void> {
 
       await fs.mkdir(UPLOAD_DIR, { recursive: true });
       await fs.writeFile(targetPath, buffer);
-      res.status(201).json({ url: `/uploads/${safeFilename}` });
+      res.status(201).json({ url: `/uploads/${safeFilename}`, filename: safeFilename });
     } catch (err) {
       next(err);
     }
   });
 
-  // COURSES CRUD
-  app.post('/api/admin/courses', requireAdmin, requireCsrf, async (req, res, next) => {
+  app.delete('/api/admin/uploads/:filename', requireAdmin, requireCsrf, async (req, res, next) => {
     try {
-      const body = (req.body || {}) as Partial<Course>;
+      const filename = sanitizeString(req.params.filename, 120);
+      if (!/^[a-f0-9-]+\.(png|jpg|webp|gif)$/i.test(filename)) {
+        res.status(400).json({ error: 'Invalid uploaded filename.' });
+        return;
+      }
+      const targetPath = path.resolve(UPLOAD_DIR, filename);
+      if (!targetPath.startsWith(UPLOAD_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid file path.' });
+        return;
+      }
+      try {
+        await fs.unlink(targetPath);
+      } catch (error: unknown) {
+        const nodeErr = error as { code?: string };
+        if (nodeErr.code === 'ENOENT') {
+          res.status(404).json({ error: 'Uploaded file not found.' });
+          return;
+        }
+        throw error;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // COURSES CRUD (ADMIN)
+  // =========================================================================
+  app.get('/api/admin/courses', requireAdmin, async (_req, res, next) => {
+    try {
+      const store = await readStore();
+      res.json(store.courses);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/admin/courses/:id', requireAdmin, async (req, res, next) => {
+    try {
+      const id = sanitizeString(req.params.id, 80);
+      const store = await readStore();
+      const course = store.courses.find((c) => c.id === id);
+      if (!course) {
+        res.status(404).json({ error: 'Course not found.' });
+        return;
+      }
+      res.json(course);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/courses', requireAdmin, requireCsrf, requireJsonObjectBody, async (req, res, next) => {
+    try {
+      const body = req.body as Partial<Course>;
       const title = sanitizeString(body.title, 160);
       if (!title) {
         res.status(400).json({ error: 'Course title is required.' });
@@ -609,6 +883,18 @@ async function startServer(): Promise<void> {
       const imageUrl = sanitizeString(body.imageUrl, 400);
       if (!isSafeMediaUrl(imageUrl)) {
         res.status(400).json({ error: 'Invalid course image URL.' });
+        return;
+      }
+      if (body.level !== undefined && !isOneOf(body.level, COURSE_LEVELS)) {
+        res.status(400).json({ error: 'Invalid course level.' });
+        return;
+      }
+      if (body.format !== undefined && !isOneOf(body.format, COURSE_FORMATS)) {
+        res.status(400).json({ error: 'Invalid course format.' });
+        return;
+      }
+      if (body.visualTheme !== undefined && !isOneOf(body.visualTheme, COURSE_VISUAL_THEMES)) {
+        res.status(400).json({ error: 'Invalid course visual theme.' });
         return;
       }
 
@@ -629,13 +915,19 @@ async function startServer(): Promise<void> {
         if (!store.siteSettings.courseCategories.includes(category)) {
           store.siteSettings.courseCategories.push(category);
         }
+        const suffix = crypto.randomUUID().slice(0, 4);
         const course: Course = {
           id: `course-${crypto.randomUUID().slice(0, 8)}`,
-          slug: `${slugify(title)}-${Date.now().toString().slice(-4)}`,
+          slug: `${safeSlug(title)}-${suffix}`,
           title,
           category,
-          shortDescription: sanitizeString(body.shortDescription, 500) || 'Practical mentor-led track with real project deliverables.',
-          fullDescription: sanitizeString(body.fullDescription, 3000) || sanitizeString(body.shortDescription, 500) || 'Practical mentor-led track with weekly portfolio labs.',
+          shortDescription:
+            sanitizeString(body.shortDescription, 500) ||
+            'Practical mentor-led track with real project deliverables.',
+          fullDescription:
+            sanitizeString(body.fullDescription, 3000) ||
+            sanitizeString(body.shortDescription, 500) ||
+            'Practical mentor-led track with weekly portfolio labs.',
           duration: sanitizeString(body.duration, 60) || '12 Weeks',
           fee: sanitizeString(body.fee, 60) || 'PKR 20,000',
           level: body.level || 'Beginner',
@@ -644,12 +936,19 @@ async function startServer(): Promise<void> {
           visualTheme: body.visualTheme || 'fullstack',
           imageUrl: imageUrl || undefined,
           featured: typeof body.featured === 'boolean' ? body.featured : false,
-          outcomes: Array.isArray(body.outcomes) && body.outcomes.length > 0
-            ? body.outcomes.slice(0, 12).map((o) => sanitizeString(o, 240)).filter(Boolean)
-            : ['Complete real portfolio projects', 'Master modern tools and workflows'],
-          curriculum: cleanCurriculum.length > 0
-            ? cleanCurriculum
-            : [{ module: '01. Core Foundations & Lab Practice', topics: ['Structured Fundamentals', 'Weekly Assignments', 'Capstone Project'] }],
+          outcomes:
+            Array.isArray(body.outcomes) && body.outcomes.length > 0
+              ? body.outcomes.slice(0, 12).map((o) => sanitizeString(o, 240)).filter(Boolean)
+              : ['Complete real portfolio projects', 'Master modern tools and workflows'],
+          curriculum:
+            cleanCurriculum.length > 0
+              ? cleanCurriculum
+              : [
+                  {
+                    module: '01. Core Foundations & Lab Practice',
+                    topics: ['Structured Fundamentals', 'Weekly Assignments', 'Capstone Project'],
+                  },
+                ],
           published: typeof body.published === 'boolean' ? body.published : true,
         };
         store.courses.unshift(course);
@@ -662,12 +961,24 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.patch('/api/admin/courses/:id', requireAdmin, requireCsrf, async (req, res, next) => {
+  const handleUpdateCourse = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const id = sanitizeString(req.params.id, 80);
-      const body = (req.body || {}) as Partial<Course>;
+      const body = req.body as Partial<Course>;
       if (typeof body.imageUrl === 'string' && !isSafeMediaUrl(body.imageUrl)) {
         res.status(400).json({ error: 'Invalid course image URL.' });
+        return;
+      }
+      if (body.level !== undefined && !isOneOf(body.level, COURSE_LEVELS)) {
+        res.status(400).json({ error: 'Invalid course level.' });
+        return;
+      }
+      if (body.format !== undefined && !isOneOf(body.format, COURSE_FORMATS)) {
+        res.status(400).json({ error: 'Invalid course format.' });
+        return;
+      }
+      if (body.visualTheme !== undefined && !isOneOf(body.visualTheme, COURSE_VISUAL_THEMES)) {
+        res.status(400).json({ error: 'Invalid course visual theme.' });
         return;
       }
 
@@ -675,9 +986,10 @@ async function startServer(): Promise<void> {
         const idx = store.courses.findIndex((c) => c.id === id);
         if (idx === -1) return null;
         const current = store.courses[idx];
-        const nextCategory = typeof body.category === 'string' && body.category.trim()
-          ? sanitizeString(body.category, 80)
-          : undefined;
+        const nextCategory =
+          typeof body.category === 'string' && body.category.trim()
+            ? sanitizeString(body.category, 80)
+            : undefined;
         if (nextCategory && !store.siteSettings.courseCategories.includes(nextCategory)) {
           store.siteSettings.courseCategories.push(nextCategory);
         }
@@ -724,7 +1036,10 @@ async function startServer(): Promise<void> {
     } catch (err) {
       next(err);
     }
-  });
+  };
+
+  app.patch('/api/admin/courses/:id', requireAdmin, requireCsrf, requireJsonObjectBody, handleUpdateCourse);
+  app.put('/api/admin/courses/:id', requireAdmin, requireCsrf, requireJsonObjectBody, handleUpdateCourse);
 
   app.delete('/api/admin/courses/:id', requireAdmin, requireCsrf, async (req, res, next) => {
     try {
@@ -744,12 +1059,103 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // ADMISSIONS & STUDENT RECORDS
-  app.patch('/api/admin/admissions/:id', requireAdmin, requireCsrf, async (req, res, next) => {
+  // =========================================================================
+  // ADMISSIONS & STUDENT RECORDS (ADMIN)
+  // =========================================================================
+  app.get('/api/admin/admissions', requireAdmin, async (req, res, next) => {
+    try {
+      const store = await readStore();
+      const status = sanitizeString(req.query.status, 40);
+      const courseId = sanitizeString(req.query.courseId, 80);
+      const items = store.admissions.filter((a) => {
+        if (status && status !== 'All' && a.status !== status) return false;
+        if (courseId && courseId !== 'All' && a.courseId !== courseId) return false;
+        return true;
+      });
+      res.json(items);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/admin/admissions/export/csv', requireAdmin, async (_req, res, next) => {
+    try {
+      const store = await readStore();
+      const headers = [
+        'Reference Code',
+        'Full Name',
+        'Father Name',
+        'WhatsApp',
+        'Email',
+        'City',
+        'Course',
+        'Qualification',
+        'Preferred Timing',
+        'Study Mode',
+        'Status',
+        'Submitted At',
+        'Admin Notes',
+      ];
+      const rows = store.admissions.map((a) =>
+        [
+          a.referenceCode,
+          a.fullName,
+          a.fatherName,
+          a.whatsappNumber,
+          a.email,
+          a.city,
+          a.courseTitle,
+          a.educationQualification,
+          a.preferredTiming,
+          a.studyMode,
+          a.status,
+          a.submittedAt,
+          a.adminNotes || '',
+        ]
+          .map(escapeCsvCell)
+          .join(',')
+      );
+      const csv = [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n');
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="pms-academy-admissions.csv"');
+      res.send(csv);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/admin/admissions/:id', requireAdmin, async (req, res, next) => {
     try {
       const id = sanitizeString(req.params.id, 80);
-      const body = (req.body || {}) as { status?: AdmissionStatus; adminNotes?: string };
-      if (body.status && !VALID_ADMISSION_STATUSES.includes(body.status)) {
+      const store = await readStore();
+      const record = store.admissions.find((a) => a.id === id);
+      if (!record) {
+        res.status(404).json({ error: 'Admission record not found.' });
+        return;
+      }
+      res.json(record);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/admin/students', requireAdmin, async (_req, res, next) => {
+    try {
+      const store = await readStore();
+      const enrolledStudents = store.admissions.filter(
+        (a) => a.status === 'Enrolled' || a.status === 'Approved'
+      );
+      res.json(enrolledStudents);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  const handleUpdateAdmission = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const id = sanitizeString(req.params.id, 80);
+      const body = req.body as { status?: AdmissionStatus; adminNotes?: string };
+      if (body.status !== undefined && !isOneOf(body.status, ADMISSION_STATUSES)) {
         res.status(400).json({ error: 'Invalid admission status.' });
         return;
       }
@@ -771,7 +1177,10 @@ async function startServer(): Promise<void> {
     } catch (err) {
       next(err);
     }
-  });
+  };
+
+  app.patch('/api/admin/admissions/:id', requireAdmin, requireCsrf, requireJsonObjectBody, handleUpdateAdmission);
+  app.put('/api/admin/admissions/:id', requireAdmin, requireCsrf, requireJsonObjectBody, handleUpdateAdmission);
 
   app.delete('/api/admin/admissions/:id', requireAdmin, requireCsrf, async (req, res, next) => {
     try {
@@ -791,10 +1200,36 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // SUCCESS STORIES CRUD
-  app.post('/api/admin/stories', requireAdmin, requireCsrf, async (req, res, next) => {
+  // =========================================================================
+  // SUCCESS STORIES CRUD (ADMIN)
+  // =========================================================================
+  app.get('/api/admin/stories', requireAdmin, async (_req, res, next) => {
     try {
-      const body = (req.body || {}) as Partial<SuccessStory>;
+      const store = await readStore();
+      res.json(store.stories);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/admin/stories/:id', requireAdmin, async (req, res, next) => {
+    try {
+      const id = sanitizeString(req.params.id, 80);
+      const store = await readStore();
+      const story = store.stories.find((s) => s.id === id);
+      if (!story) {
+        res.status(404).json({ error: 'Success story not found.' });
+        return;
+      }
+      res.json(story);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/stories', requireAdmin, requireCsrf, requireJsonObjectBody, async (req, res, next) => {
+    try {
+      const body = req.body as Partial<SuccessStory>;
       const studentName = sanitizeString(body.studentName, 120);
       if (!studentName) {
         res.status(400).json({ error: 'Student name is required.' });
@@ -803,6 +1238,10 @@ async function startServer(): Promise<void> {
       const photoUrl = sanitizeString(body.photoUrl, 400);
       if (!isSafeMediaUrl(photoUrl)) {
         res.status(400).json({ error: 'Invalid student photo URL.' });
+        return;
+      }
+      if (body.avatarTone !== undefined && !isOneOf(body.avatarTone, AVATAR_TONES)) {
+        res.status(400).json({ error: 'Invalid avatar tone.' });
         return;
       }
 
@@ -818,11 +1257,21 @@ async function startServer(): Promise<void> {
           cohort: sanitizeString(body.cohort, 60) || 'Batch 2026',
           achievement: sanitizeString(body.achievement, 240) || 'Completed capstone project and portfolio',
           currentRole: sanitizeString(body.currentRole, 120) || 'Academy Graduate',
-          shortTestimonial: sanitizeString(body.shortTestimonial, 600) || 'Practical mentorship helped me launch my digital career.',
-          fullStory: sanitizeString(body.fullStory, 3000) || sanitizeString(body.shortTestimonial, 600) || 'Completed structured hands-on modules at PMS Academy.',
+          shortTestimonial:
+            sanitizeString(body.shortTestimonial, 600) ||
+            'Practical mentorship helped me launch my digital career.',
+          fullStory:
+            sanitizeString(body.fullStory, 3000) ||
+            sanitizeString(body.shortTestimonial, 600) ||
+            'Completed structured hands-on modules at PMS Academy.',
           beforeAfter: {
-            before: sanitizeString(body.beforeAfter?.before, 400) || 'Aspiring learner building foundational skills',
-            outcome: sanitizeString(body.beforeAfter?.outcome, 400) || sanitizeString(body.achievement, 240) || 'Graduated with completed portfolio projects',
+            before:
+              sanitizeString(body.beforeAfter?.before, 400) ||
+              'Aspiring learner building foundational skills',
+            outcome:
+              sanitizeString(body.beforeAfter?.outcome, 400) ||
+              sanitizeString(body.achievement, 240) ||
+              'Graduated with completed portfolio projects',
           },
           published: typeof body.published === 'boolean' ? body.published : true,
         };
@@ -835,21 +1284,26 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.patch('/api/admin/stories/:id', requireAdmin, requireCsrf, async (req, res, next) => {
+  const handleUpdateStory = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const id = sanitizeString(req.params.id, 80);
-      const body = (req.body || {}) as Partial<SuccessStory>;
+      const body = req.body as Partial<SuccessStory>;
       if (typeof body.photoUrl === 'string' && !isSafeMediaUrl(body.photoUrl)) {
         res.status(400).json({ error: 'Invalid student photo URL.' });
+        return;
+      }
+      if (body.avatarTone !== undefined && !isOneOf(body.avatarTone, AVATAR_TONES)) {
+        res.status(400).json({ error: 'Invalid avatar tone.' });
         return;
       }
       const updated = await mutateStore((store) => {
         const idx = store.stories.findIndex((s) => s.id === id);
         if (idx === -1) return null;
         const current = store.stories[idx];
-        const nextName = typeof body.studentName === 'string' && body.studentName.trim()
-          ? sanitizeString(body.studentName, 120)
-          : current.studentName;
+        const nextName =
+          typeof body.studentName === 'string' && body.studentName.trim()
+            ? sanitizeString(body.studentName, 120)
+            : current.studentName;
         store.stories[idx] = {
           ...current,
           studentName: nextName,
@@ -863,7 +1317,7 @@ async function startServer(): Promise<void> {
           ...(typeof body.achievement === 'string' ? { achievement: sanitizeString(body.achievement, 240) } : {}),
           ...(typeof body.shortTestimonial === 'string' ? { shortTestimonial: sanitizeString(body.shortTestimonial, 600) } : {}),
           ...(typeof body.fullStory === 'string' ? { fullStory: sanitizeString(body.fullStory, 3000) } : {}),
-          ...(body.beforeAfter
+          ...(body.beforeAfter && isPlainObject(body.beforeAfter)
             ? {
                 beforeAfter: {
                   before: sanitizeString(body.beforeAfter.before, 400) || current.beforeAfter.before,
@@ -883,7 +1337,10 @@ async function startServer(): Promise<void> {
     } catch (err) {
       next(err);
     }
-  });
+  };
+
+  app.patch('/api/admin/stories/:id', requireAdmin, requireCsrf, requireJsonObjectBody, handleUpdateStory);
+  app.put('/api/admin/stories/:id', requireAdmin, requireCsrf, requireJsonObjectBody, handleUpdateStory);
 
   app.delete('/api/admin/stories/:id', requireAdmin, requireCsrf, async (req, res, next) => {
     try {
@@ -903,10 +1360,36 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // STUDENT PROJECTS CRUD
-  app.post('/api/admin/projects', requireAdmin, requireCsrf, async (req, res, next) => {
+  // =========================================================================
+  // STUDENT PROJECTS CRUD (ADMIN)
+  // =========================================================================
+  app.get('/api/admin/projects', requireAdmin, async (_req, res, next) => {
     try {
-      const body = (req.body || {}) as Partial<StudentProject>;
+      const store = await readStore();
+      res.json(store.projects);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/admin/projects/:id', requireAdmin, async (req, res, next) => {
+    try {
+      const id = sanitizeString(req.params.id, 80);
+      const store = await readStore();
+      const project = store.projects.find((p) => p.id === id);
+      if (!project) {
+        res.status(404).json({ error: 'Project not found.' });
+        return;
+      }
+      res.json(project);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/projects', requireAdmin, requireCsrf, requireJsonObjectBody, async (req, res, next) => {
+    try {
+      const body = req.body as Partial<StudentProject>;
       const title = sanitizeString(body.title, 160);
       if (!title) {
         res.status(400).json({ error: 'Project title is required.' });
@@ -920,6 +1403,14 @@ async function startServer(): Promise<void> {
         res.status(400).json({ error: 'Please provide valid http/https links and uploaded image URLs.' });
         return;
       }
+      if (body.category !== undefined && !isOneOf(body.category, PROJECT_CATEGORIES)) {
+        res.status(400).json({ error: 'Invalid project category.' });
+        return;
+      }
+      if (body.visualScheme !== undefined && !isOneOf(body.visualScheme, PROJECT_VISUAL_SCHEMES)) {
+        res.status(400).json({ error: 'Invalid project visual scheme.' });
+        return;
+      }
 
       const created = await mutateStore((store) => {
         const project: StudentProject = {
@@ -928,16 +1419,18 @@ async function startServer(): Promise<void> {
           studentAuthor: sanitizeString(body.studentAuthor, 120) || 'PMS Student',
           category: body.category || 'Web Development',
           description: sanitizeString(body.description, 1000) || 'Responsive student portfolio website project.',
-          technologies: Array.isArray(body.technologies) && body.technologies.length > 0
-            ? body.technologies.map((t) => sanitizeString(t, 50)).filter(Boolean).slice(0, 12)
-            : ['React', 'Tailwind CSS'],
+          technologies:
+            Array.isArray(body.technologies) && body.technologies.length > 0
+              ? body.technologies.map((t) => sanitizeString(t, 50)).filter(Boolean).slice(0, 12)
+              : ['React', 'Tailwind CSS'],
           liveUrl: liveUrl || 'https://example.com/demo',
           githubUrl: githubUrl || undefined,
           screenshotUrl: screenshotUrl || undefined,
           visualScheme: body.visualScheme || 'saas',
-          highlights: Array.isArray(body.highlights) && body.highlights.length > 0
-            ? body.highlights.map((h) => sanitizeString(h, 200)).filter(Boolean).slice(0, 8)
-            : ['Responsive desktop & mobile layout', 'Clean UI components'],
+          highlights:
+            Array.isArray(body.highlights) && body.highlights.length > 0
+              ? body.highlights.map((h) => sanitizeString(h, 200)).filter(Boolean).slice(0, 8)
+              : ['Responsive desktop & mobile layout', 'Clean UI components'],
           featured: typeof body.featured === 'boolean' ? body.featured : false,
           published: typeof body.published === 'boolean' ? body.published : true,
         };
@@ -951,10 +1444,10 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.patch('/api/admin/projects/:id', requireAdmin, requireCsrf, async (req, res, next) => {
+  const handleUpdateProject = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const id = sanitizeString(req.params.id, 80);
-      const body = (req.body || {}) as Partial<StudentProject>;
+      const body = req.body as Partial<StudentProject>;
       if (typeof body.liveUrl === 'string' && !isValidOptionalHttpUrl(body.liveUrl)) {
         res.status(400).json({ error: 'Invalid live website URL.' });
         return;
@@ -965,6 +1458,14 @@ async function startServer(): Promise<void> {
       }
       if (typeof body.screenshotUrl === 'string' && !isSafeMediaUrl(body.screenshotUrl)) {
         res.status(400).json({ error: 'Invalid screenshot URL.' });
+        return;
+      }
+      if (body.category !== undefined && !isOneOf(body.category, PROJECT_CATEGORIES)) {
+        res.status(400).json({ error: 'Invalid project category.' });
+        return;
+      }
+      if (body.visualScheme !== undefined && !isOneOf(body.visualScheme, PROJECT_VISUAL_SCHEMES)) {
+        res.status(400).json({ error: 'Invalid project visual scheme.' });
         return;
       }
 
@@ -997,7 +1498,10 @@ async function startServer(): Promise<void> {
     } catch (err) {
       next(err);
     }
-  });
+  };
+
+  app.patch('/api/admin/projects/:id', requireAdmin, requireCsrf, requireJsonObjectBody, handleUpdateProject);
+  app.put('/api/admin/projects/:id', requireAdmin, requireCsrf, requireJsonObjectBody, handleUpdateProject);
 
   app.delete('/api/admin/projects/:id', requireAdmin, requireCsrf, async (req, res, next) => {
     try {
@@ -1017,12 +1521,72 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // REVIEWS MODERATION & FULL EDITING (Approve, Reject, Edit, Publish/Hide, Feature, Delete)
-  app.patch('/api/admin/reviews/:id', requireAdmin, requireCsrf, async (req, res, next) => {
+  // =========================================================================
+  // REVIEWS MODERATION & FULL EDITING (ADMIN)
+  // =========================================================================
+  app.get('/api/admin/reviews', requireAdmin, async (req, res, next) => {
+    try {
+      const store = await readStore();
+      const status = sanitizeString(req.query.status, 20);
+      if (status && status !== 'all' && isOneOf(status, REVIEW_STATUSES)) {
+        res.json(store.reviews.filter((r) => r.status === status));
+        return;
+      }
+      res.json(store.reviews);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/reviews', requireAdmin, requireCsrf, requireJsonObjectBody, async (req, res, next) => {
+    try {
+      const body = req.body as Partial<StudentReview>;
+      const studentName = sanitizeString(body.studentName, 120);
+      const reviewText = sanitizeString(body.reviewText, 1200);
+      const rating = body.rating !== undefined ? Number(body.rating) : 5;
+
+      if (!studentName || !reviewText || !Number.isInteger(rating) || rating < 1 || rating > 5) {
+        res.status(400).json({ error: 'Student name, review text, and integer rating (1–5) are required.' });
+        return;
+      }
+      if (body.status !== undefined && !isOneOf(body.status, REVIEW_STATUSES)) {
+        res.status(400).json({ error: 'Invalid review moderation status.' });
+        return;
+      }
+
+      const status: ReviewModerationStatus = body.status || 'approved';
+      const published = typeof body.published === 'boolean' ? body.published : status === 'approved';
+      const formattedDate =
+        sanitizeString(body.reviewDate, 60) ||
+        new Date().toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+
+      const created = await mutateStore((store) => {
+        const record: StudentReview = {
+          id: `rev-${crypto.randomUUID().slice(0, 8)}`,
+          studentName,
+          initials: getInitials(studentName),
+          courseName: sanitizeString(body.courseName, 140) || undefined,
+          rating,
+          reviewText,
+          reviewDate: formattedDate,
+          status,
+          featured: typeof body.featured === 'boolean' ? body.featured : false,
+          published,
+        };
+        store.reviews.unshift(record);
+        return record;
+      });
+      res.status(201).json(created);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  const handleUpdateReview = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const id = sanitizeString(req.params.id, 80);
-      const body = (req.body || {}) as Partial<StudentReview>;
-      if (body.status && !VALID_REVIEW_STATUSES.includes(body.status)) {
+      const body = req.body as Partial<StudentReview>;
+      if (body.status !== undefined && !isOneOf(body.status, REVIEW_STATUSES)) {
         res.status(400).json({ error: 'Invalid review moderation status.' });
         return;
       }
@@ -1083,6 +1647,55 @@ async function startServer(): Promise<void> {
     } catch (err) {
       next(err);
     }
+  };
+
+  app.patch('/api/admin/reviews/:id', requireAdmin, requireCsrf, requireJsonObjectBody, handleUpdateReview);
+  app.put('/api/admin/reviews/:id', requireAdmin, requireCsrf, requireJsonObjectBody, handleUpdateReview);
+
+  app.post('/api/admin/reviews/:id/approve', requireAdmin, requireCsrf, async (req, res, next) => {
+    try {
+      const id = sanitizeString(req.params.id, 80);
+      const updated = await mutateStore((store) => {
+        const idx = store.reviews.findIndex((r) => r.id === id);
+        if (idx === -1) return null;
+        store.reviews[idx] = {
+          ...store.reviews[idx],
+          status: 'approved',
+          published: true,
+        };
+        return store.reviews[idx];
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Review not found.' });
+        return;
+      }
+      res.json(updated);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/reviews/:id/reject', requireAdmin, requireCsrf, async (req, res, next) => {
+    try {
+      const id = sanitizeString(req.params.id, 80);
+      const updated = await mutateStore((store) => {
+        const idx = store.reviews.findIndex((r) => r.id === id);
+        if (idx === -1) return null;
+        store.reviews[idx] = {
+          ...store.reviews[idx],
+          status: 'rejected',
+          published: false,
+        };
+        return store.reviews[idx];
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Review not found.' });
+        return;
+      }
+      res.json(updated);
+    } catch (err) {
+      next(err);
+    }
   });
 
   app.delete('/api/admin/reviews/:id', requireAdmin, requireCsrf, async (req, res, next) => {
@@ -1103,14 +1716,44 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // GALLERY MANAGEMENT
-  app.post('/api/admin/gallery', requireAdmin, requireCsrf, async (req, res, next) => {
+  // =========================================================================
+  // GALLERY MANAGEMENT (ADMIN)
+  // =========================================================================
+  app.get('/api/admin/gallery', requireAdmin, async (_req, res, next) => {
     try {
-      const body = (req.body || {}) as Partial<GalleryItem>;
+      const store = await readStore();
+      res.json(store.gallery);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/admin/gallery/:id', requireAdmin, async (req, res, next) => {
+    try {
+      const id = sanitizeString(req.params.id, 80);
+      const store = await readStore();
+      const item = store.gallery.find((g) => g.id === id);
+      if (!item) {
+        res.status(404).json({ error: 'Gallery item not found.' });
+        return;
+      }
+      res.json(item);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/gallery', requireAdmin, requireCsrf, requireJsonObjectBody, async (req, res, next) => {
+    try {
+      const body = req.body as Partial<GalleryItem>;
       const title = sanitizeString(body.title, 160);
       const imageUrl = sanitizeString(body.imageUrl, 400);
       if (!title || !imageUrl || !isSafeMediaUrl(imageUrl)) {
         res.status(400).json({ error: 'Valid gallery title and image are required.' });
+        return;
+      }
+      if (body.category !== undefined && !isOneOf(body.category, GALLERY_CATEGORIES)) {
+        res.status(400).json({ error: 'Invalid gallery category.' });
         return;
       }
 
@@ -1134,12 +1777,16 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.patch('/api/admin/gallery/:id', requireAdmin, requireCsrf, async (req, res, next) => {
+  const handleUpdateGallery = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const id = sanitizeString(req.params.id, 80);
-      const body = (req.body || {}) as Partial<GalleryItem>;
+      const body = req.body as Partial<GalleryItem>;
       if (typeof body.imageUrl === 'string' && !isSafeMediaUrl(body.imageUrl)) {
         res.status(400).json({ error: 'Invalid gallery image URL.' });
+        return;
+      }
+      if (body.category !== undefined && !isOneOf(body.category, GALLERY_CATEGORIES)) {
+        res.status(400).json({ error: 'Invalid gallery category.' });
         return;
       }
 
@@ -1164,7 +1811,10 @@ async function startServer(): Promise<void> {
     } catch (err) {
       next(err);
     }
-  });
+  };
+
+  app.patch('/api/admin/gallery/:id', requireAdmin, requireCsrf, requireJsonObjectBody, handleUpdateGallery);
+  app.put('/api/admin/gallery/:id', requireAdmin, requireCsrf, requireJsonObjectBody, handleUpdateGallery);
 
   app.delete('/api/admin/gallery/:id', requireAdmin, requireCsrf, async (req, res, next) => {
     try {
@@ -1184,11 +1834,46 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // CONTACT INQUIRIES
-  app.patch('/api/admin/inquiries/:id', requireAdmin, requireCsrf, async (req, res, next) => {
+  // =========================================================================
+  // CONTACT INQUIRIES (ADMIN)
+  // =========================================================================
+  app.get('/api/admin/inquiries', requireAdmin, async (req, res, next) => {
+    try {
+      const store = await readStore();
+      const status = sanitizeString(req.query.status, 20);
+      if (status === 'New' || status === 'Reviewed') {
+        res.json(store.contactInquiries.filter((i) => i.status === status));
+        return;
+      }
+      res.json(store.contactInquiries);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/admin/inquiries/:id', requireAdmin, async (req, res, next) => {
     try {
       const id = sanitizeString(req.params.id, 80);
-      const body = (req.body || {}) as { status?: 'New' | 'Reviewed'; adminReply?: string };
+      const store = await readStore();
+      const inquiry = store.contactInquiries.find((i) => i.id === id);
+      if (!inquiry) {
+        res.status(404).json({ error: 'Inquiry not found.' });
+        return;
+      }
+      res.json(inquiry);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  const handleUpdateInquiry = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const id = sanitizeString(req.params.id, 80);
+      const body = req.body as { status?: 'New' | 'Reviewed'; adminReply?: string };
+      if (body.status !== undefined && body.status !== 'New' && body.status !== 'Reviewed') {
+        res.status(400).json({ error: 'Invalid inquiry status.' });
+        return;
+      }
       const status = body.status === 'Reviewed' ? 'Reviewed' : body.status === 'New' ? 'New' : undefined;
       const updated = await mutateStore((store) => {
         const idx = store.contactInquiries.findIndex((i) => i.id === id);
@@ -1212,7 +1897,10 @@ async function startServer(): Promise<void> {
     } catch (err) {
       next(err);
     }
-  });
+  };
+
+  app.patch('/api/admin/inquiries/:id', requireAdmin, requireCsrf, requireJsonObjectBody, handleUpdateInquiry);
+  app.put('/api/admin/inquiries/:id', requireAdmin, requireCsrf, requireJsonObjectBody, handleUpdateInquiry);
 
   app.delete('/api/admin/inquiries/:id', requireAdmin, requireCsrf, async (req, res, next) => {
     try {
@@ -1232,27 +1920,41 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // HOMEPAGE CONTENT MANAGEMENT
-  app.put('/api/admin/homepage', requireAdmin, requireCsrf, async (req, res, next) => {
+  // =========================================================================
+  // HOMEPAGE CONTENT MANAGEMENT (ADMIN)
+  // =========================================================================
+  app.get('/api/admin/homepage', requireAdmin, async (_req, res, next) => {
     try {
-      const body = (req.body || {}) as Partial<HomepageContent>;
+      const store = await readStore();
+      res.json(store.homepageContent);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put('/api/admin/homepage', requireAdmin, requireCsrf, requireJsonObjectBody, async (req, res, next) => {
+    try {
+      const body = req.body as Partial<HomepageContent>;
       if (typeof body.heroImageUrl === 'string' && !isSafeMediaUrl(body.heroImageUrl)) {
         res.status(400).json({ error: 'Invalid hero image URL.' });
         return;
       }
-      if (body.promoBanner && typeof body.promoBanner.ctaLink === 'string' && !isSafeNavigationHref(body.promoBanner.ctaLink)) {
+      if (body.promoBanner && isPlainObject(body.promoBanner) && typeof body.promoBanner.ctaLink === 'string' && !isSafeNavigationHref(body.promoBanner.ctaLink)) {
         res.status(400).json({ error: 'Invalid promo banner CTA link.' });
         return;
       }
 
-      const VALID_KEYS: HomepageSectionKey[] = ['hero', 'highlights', 'courses', 'stories', 'projects', 'reviews', 'cta', 'custom'];
       if (Array.isArray(body.sections)) {
         for (const sec of body.sections) {
-          if (sec.imageUrl && !isSafeMediaUrl(sec.imageUrl)) {
+          if (!isPlainObject(sec)) {
+            res.status(400).json({ error: 'Invalid section item.' });
+            return;
+          }
+          if (typeof sec.imageUrl === 'string' && !isSafeMediaUrl(sec.imageUrl)) {
             res.status(400).json({ error: 'Invalid section image URL.' });
             return;
           }
-          if (sec.ctaLink && !isSafeNavigationHref(sec.ctaLink)) {
+          if (typeof sec.ctaLink === 'string' && !isSafeNavigationHref(sec.ctaLink)) {
             res.status(400).json({ error: 'Invalid section CTA link.' });
             return;
           }
@@ -1265,7 +1967,7 @@ async function startServer(): Promise<void> {
               .slice(0, 20)
               .map((sec) => ({
                 id: sanitizeString(sec.id, 60) || `sec-${crypto.randomUUID().slice(0, 8)}`,
-                key: VALID_KEYS.includes(sec.key) ? sec.key : 'custom',
+                key: isOneOf(sec.key, HOMEPAGE_SECTION_KEYS) ? sec.key : 'custom',
                 label: sanitizeString(sec.label, 100) || 'Custom Section',
                 visible: typeof sec.visible === 'boolean' ? sec.visible : true,
                 ...(typeof sec.eyebrow === 'string' ? { eyebrow: sanitizeString(sec.eyebrow, 80) } : {}),
@@ -1286,7 +1988,7 @@ async function startServer(): Promise<void> {
           ...(typeof body.heroImageUrl === 'string' ? { heroImageUrl: sanitizeString(body.heroImageUrl, 400) || undefined } : {}),
           ...(typeof body.primaryCtaLabel === 'string' ? { primaryCtaLabel: sanitizeString(body.primaryCtaLabel, 60) } : {}),
           ...(typeof body.secondaryCtaLabel === 'string' ? { secondaryCtaLabel: sanitizeString(body.secondaryCtaLabel, 60) } : {}),
-          ...(body.promoBanner
+          ...(body.promoBanner && isPlainObject(body.promoBanner)
             ? {
                 promoBanner: {
                   enabled: Boolean(body.promoBanner.enabled),
@@ -1322,17 +2024,28 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // ABOUT US MANAGEMENT
-  app.put('/api/admin/about', requireAdmin, requireCsrf, async (req, res, next) => {
+  // =========================================================================
+  // ABOUT US MANAGEMENT (ADMIN)
+  // =========================================================================
+  app.get('/api/admin/about', requireAdmin, async (_req, res, next) => {
     try {
-      const body = (req.body || {}) as Partial<AboutContent>;
+      const store = await readStore();
+      res.json(store.aboutContent);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put('/api/admin/about', requireAdmin, requireCsrf, requireJsonObjectBody, async (req, res, next) => {
+    try {
+      const body = req.body as Partial<AboutContent>;
       if (typeof body.showcaseImageUrl === 'string' && !isSafeMediaUrl(body.showcaseImageUrl)) {
         res.status(400).json({ error: 'Invalid showcase image URL.' });
         return;
       }
       if (Array.isArray(body.teamMembers)) {
         for (const member of body.teamMembers) {
-          if (member.photoUrl && !isSafeMediaUrl(member.photoUrl)) {
+          if (member?.photoUrl && !isSafeMediaUrl(member.photoUrl)) {
             res.status(400).json({ error: 'Invalid team member photo URL.' });
             return;
           }
@@ -1344,9 +2057,9 @@ async function startServer(): Promise<void> {
           ? body.achievements
               .slice(0, 8)
               .map((a) => ({
-                id: sanitizeString(a.id, 60) || `ach-${crypto.randomUUID().slice(0, 8)}`,
-                value: sanitizeString(a.value, 40),
-                label: sanitizeString(a.label, 120),
+                id: sanitizeString(a?.id, 60) || `ach-${crypto.randomUUID().slice(0, 8)}`,
+                value: sanitizeString(a?.value, 40),
+                label: sanitizeString(a?.label, 120),
               }))
               .filter((a) => a.value && a.label)
           : undefined;
@@ -1355,12 +2068,12 @@ async function startServer(): Promise<void> {
           ? body.teamMembers
               .slice(0, 20)
               .map((m) => ({
-                id: sanitizeString(m.id, 60) || `team-${crypto.randomUUID().slice(0, 8)}`,
-                name: sanitizeString(m.name, 120),
-                role: sanitizeString(m.role, 120),
-                bio: sanitizeString(m.bio, 500),
-                photoUrl: sanitizeString(m.photoUrl, 400) || undefined,
-                published: typeof m.published === 'boolean' ? m.published : true,
+                id: sanitizeString(m?.id, 60) || `team-${crypto.randomUUID().slice(0, 8)}`,
+                name: sanitizeString(m?.name, 120),
+                role: sanitizeString(m?.role, 120),
+                bio: sanitizeString(m?.bio, 500),
+                photoUrl: sanitizeString(m?.photoUrl, 400) || undefined,
+                published: typeof m?.published === 'boolean' ? m.published : true,
               }))
               .filter((m) => m.name)
           : undefined;
@@ -1386,13 +2099,13 @@ async function startServer(): Promise<void> {
           ...(Array.isArray(body.pillars) && body.pillars.length > 0
             ? {
                 pillars: body.pillars.slice(0, 6).map((p) => ({
-                  title: sanitizeString(p.title, 120),
-                  description: sanitizeString(p.description, 500),
+                  title: sanitizeString(p?.title, 120),
+                  description: sanitizeString(p?.description, 500),
                 })),
               }
             : {}),
           ...(cleanTeam ? { teamMembers: cleanTeam } : {}),
-          ...(body.sectionVisibility
+          ...(body.sectionVisibility && isPlainObject(body.sectionVisibility)
             ? {
                 sectionVisibility: {
                   showIntro: typeof body.sectionVisibility.showIntro === 'boolean' ? body.sectionVisibility.showIntro : store.aboutContent.sectionVisibility.showIntro,
@@ -1414,10 +2127,21 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // WEBSITE, NAVIGATION, SEO & CONTACT SETTINGS
-  app.put('/api/admin/settings', requireAdmin, requireCsrf, async (req, res, next) => {
+  // =========================================================================
+  // WEBSITE, NAVIGATION, SEO & CONTACT SETTINGS (ADMIN)
+  // =========================================================================
+  app.get('/api/admin/settings', requireAdmin, async (_req, res, next) => {
     try {
-      const body = (req.body || {}) as Partial<SiteSettings>;
+      const store = await readStore();
+      res.json(store.siteSettings);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put('/api/admin/settings', requireAdmin, requireCsrf, requireJsonObjectBody, async (req, res, next) => {
+    try {
+      const body = req.body as Partial<SiteSettings>;
       if (typeof body.email === 'string' && !isValidEmail(body.email)) {
         res.status(400).json({ error: 'Please enter a valid contact email address.' });
         return;
@@ -1477,10 +2201,10 @@ async function startServer(): Promise<void> {
         links
           .slice(0, 15)
           .map((item) => ({
-            id: sanitizeString(item.id, 60) || `link-${crypto.randomUUID().slice(0, 8)}`,
-            label: sanitizeString(item.label, 60),
-            path: sanitizeString(item.path, 300) || '/',
-            visible: typeof item.visible === 'boolean' ? item.visible : true,
+            id: sanitizeString(item?.id, 60) || `link-${crypto.randomUUID().slice(0, 8)}`,
+            label: sanitizeString(item?.label, 60),
+            path: sanitizeString(item?.path, 300) || '/',
+            visible: typeof item?.visible === 'boolean' ? item.visible : true,
           }))
           .filter((item) => item.label.length > 0);
 
@@ -1551,27 +2275,23 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // =========================================================================
   // WEBSITE CONTROLS (12 FUNCTIONAL ON/OFF FEATURE SWITCHES)
-  app.put('/api/admin/controls', requireAdmin, requireCsrf, async (req, res, next) => {
+  // =========================================================================
+  app.get('/api/admin/controls', requireAdmin, async (_req, res, next) => {
     try {
-      const body = (req.body || {}) as Record<string, unknown>;
-      const controlKeys: Array<keyof WebsiteControls> = [
-        'showWhatsappButton',
-        'showPhone',
-        'showEmail',
-        'showLinkedin',
-        'showTiktok',
-        'showContactSection',
-        'showReviewsSection',
-        'showSuccessStoriesSection',
-        'showStudentProjectsSection',
-        'showCoursesSection',
-        'showAdmissionForm',
-        'showGallerySection',
-      ];
+      const store = await readStore();
+      res.json(store.siteSettings.controls);
+    } catch (err) {
+      next(err);
+    }
+  });
 
+  app.put('/api/admin/controls', requireAdmin, requireCsrf, requireJsonObjectBody, async (req, res, next) => {
+    try {
+      const body = req.body as Record<string, unknown>;
       const patch: Partial<WebsiteControls> = {};
-      for (const key of controlKeys) {
+      for (const key of WEBSITE_CONTROL_KEYS) {
         if (key in body) {
           if (typeof body[key] !== 'boolean') {
             res.status(400).json({ error: `Control "${key}" must be a boolean.` });
@@ -1621,8 +2341,21 @@ async function startServer(): Promise<void> {
   }
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    console.error('Server error:', err);
+    const httpErr = err as { status?: number; statusCode?: number; type?: string };
     if (!res.headersSent) {
+      if (httpErr?.type === 'entity.parse.failed' || (err instanceof SyntaxError && httpErr?.status === 400)) {
+        res.status(400).json({ error: 'Invalid JSON request body.' });
+        return;
+      }
+      if (httpErr?.type === 'entity.too.large' || httpErr?.status === 413) {
+        res.status(413).json({ error: 'Request payload is too large.' });
+        return;
+      }
+      if (typeof httpErr?.status === 'number' && httpErr.status >= 400 && httpErr.status < 500) {
+        res.status(httpErr.status).json({ error: 'Request could not be processed.' });
+        return;
+      }
+      console.error('Server error:', err);
       res.status(500).json({ error: 'An unexpected server error occurred.' });
     }
   });

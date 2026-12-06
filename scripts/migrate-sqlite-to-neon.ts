@@ -81,6 +81,32 @@ function remapStoreMediaUrls(store: AcademyStoreData, urlMap: Map<string, string
   };
 }
 
+type BlobAuthOptions = {
+  token?: string;
+  oidcToken?: string;
+  storeId?: string;
+};
+
+function isBlobConfigured(): boolean {
+  if (process.env.BLOB_READ_WRITE_TOKEN?.trim()) {
+    return true;
+  }
+  return Boolean(process.env.VERCEL_OIDC_TOKEN?.trim() && process.env.BLOB_STORE_ID?.trim());
+}
+
+function getBlobAuthOptions(): BlobAuthOptions {
+  const storeId = process.env.BLOB_STORE_ID?.trim();
+  const oidcToken = process.env.VERCEL_OIDC_TOKEN?.trim();
+  if (storeId && oidcToken) {
+    return { oidcToken, storeId };
+  }
+  const readWriteToken = process.env.BLOB_READ_WRITE_TOKEN?.trim();
+  if (readWriteToken) {
+    return { token: readWriteToken };
+  }
+  return {};
+}
+
 async function migrateUploadsToBlob(): Promise<Map<string, string>> {
   const urlMap = new Map<string, string>();
   let entries: string[] = [];
@@ -99,13 +125,14 @@ async function migrateUploadsToBlob(): Promise<Map<string, string>> {
     return urlMap;
   }
 
-  const blobToken = process.env.BLOB_READ_WRITE_TOKEN?.trim();
-  if (!blobToken) {
+  if (!isBlobConfigured()) {
     throw new Error(
       `Found ${imageFiles.length} local upload file(s) in ${path.relative(process.cwd(), UPLOAD_DIR)}, ` +
-        'but BLOB_READ_WRITE_TOKEN is not set. Set BLOB_READ_WRITE_TOKEN before migrating.'
+        'but Vercel Blob credentials are not set. Set BLOB_READ_WRITE_TOKEN, or set both VERCEL_OIDC_TOKEN and BLOB_STORE_ID before migrating.'
     );
   }
+
+  const blobAuthOptions = getBlobAuthOptions();
 
   for (const filename of imageFiles) {
     const fullPath = path.resolve(UPLOAD_DIR, filename);
@@ -124,6 +151,7 @@ async function migrateUploadsToBlob(): Promise<Map<string, string>> {
       contentType: MIME_BY_EXT[detectedExt],
       addRandomSuffix: false,
       allowOverwrite: true,
+      ...blobAuthOptions,
     });
 
     urlMap.set(`/uploads/${filename}`, blob.url);
@@ -184,7 +212,7 @@ async function ensurePgSchema(pool: Pool): Promise<void> {
       course_completed TEXT NOT NULL,
       cohort TEXT NOT NULL,
       achievement TEXT NOT NULL,
-      current_role TEXT NOT NULL,
+      "current_role" TEXT NOT NULL,
       short_testimonial TEXT NOT NULL,
       full_story TEXT NOT NULL,
       before_text TEXT NOT NULL,
@@ -430,7 +458,7 @@ async function main(): Promise<void> {
         await client.query(
           `INSERT INTO success_stories (
             id, sort_order, student_name, initials, avatar_tone, photo_url, featured,
-            course_completed, cohort, achievement, current_role, short_testimonial,
+            course_completed, cohort, achievement, "current_role", short_testimonial,
             full_story, before_text, outcome_text, published
           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
           [

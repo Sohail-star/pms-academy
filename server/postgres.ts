@@ -111,7 +111,7 @@ async function createPgSchema(pool: Pool): Promise<void> {
       course_completed TEXT NOT NULL,
       cohort TEXT NOT NULL,
       achievement TEXT NOT NULL,
-      current_role TEXT NOT NULL,
+      "current_role" TEXT NOT NULL,
       short_testimonial TEXT NOT NULL,
       full_story TEXT NOT NULL,
       before_text TEXT NOT NULL,
@@ -298,7 +298,7 @@ export async function writeAllToPg(pool: Pool, data: AcademyStoreData): Promise<
       await client.query(
         `INSERT INTO success_stories (
           id, sort_order, student_name, initials, avatar_tone, photo_url, featured,
-          course_completed, cohort, achievement, current_role, short_testimonial,
+          course_completed, cohort, achievement, "current_role", short_testimonial,
           full_story, before_text, outcome_text, published
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
         [

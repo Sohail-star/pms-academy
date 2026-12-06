@@ -95,8 +95,41 @@ const IMAGE_MIME_BY_EXT: Record<'.png' | '.jpg' | '.gif' | '.webp', string> = {
   '.webp': 'image/webp',
 };
 
-function isBlobConfigured(): boolean {
-  return Boolean(process.env.BLOB_READ_WRITE_TOKEN?.trim());
+type BlobAuthOptions = {
+  token?: string;
+  oidcToken?: string;
+  storeId?: string;
+};
+
+function getBlobOidcToken(req?: Request): string | undefined {
+  const headerToken = req?.get('x-vercel-oidc-token')?.trim();
+  if (headerToken) return headerToken;
+  const envToken = process.env.VERCEL_OIDC_TOKEN?.trim();
+  return envToken || undefined;
+}
+
+function isBlobConfigured(req?: Request): boolean {
+  if (process.env.BLOB_READ_WRITE_TOKEN?.trim()) {
+    return true;
+  }
+  const storeId = process.env.BLOB_STORE_ID?.trim();
+  if (!storeId) {
+    return false;
+  }
+  return Boolean(getBlobOidcToken(req));
+}
+
+function getBlobAuthOptions(req?: Request): BlobAuthOptions {
+  const storeId = process.env.BLOB_STORE_ID?.trim();
+  const oidcToken = getBlobOidcToken(req);
+  if (storeId && oidcToken) {
+    return { oidcToken, storeId };
+  }
+  const readWriteToken = process.env.BLOB_READ_WRITE_TOKEN?.trim();
+  if (readWriteToken) {
+    return { token: readWriteToken };
+  }
+  return {};
 }
 
 async function requireAdmin(req: AdminRequest, res: Response, next: NextFunction): Promise<void> {
@@ -831,11 +864,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
       const safeFilename = `${crypto.randomUUID()}${ext}`;
 
-      if (isBlobConfigured()) {
+      if (isBlobConfigured(req)) {
         const blob = await put(`pms-academy/${safeFilename}`, buffer, {
           access: 'public',
           contentType: IMAGE_MIME_BY_EXT[ext],
           addRandomSuffix: false,
+          ...getBlobAuthOptions(req),
         });
         res.status(201).json({ url: blob.url, filename: safeFilename, storage: 'vercel-blob' });
         return;
@@ -843,7 +877,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
       if (process.env.VERCEL) {
         res.status(503).json({
-          error: 'BLOB_READ_WRITE_TOKEN is not configured for persistent Vercel Blob uploads.',
+          error:
+            'Vercel Blob storage is not configured. Set BLOB_READ_WRITE_TOKEN, or set BLOB_STORE_ID with VERCEL_OIDC_TOKEN.',
         });
         return;
       }
@@ -872,11 +907,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       }
 
       if (isVercelBlobUrl(url)) {
-        if (!isBlobConfigured()) {
-          res.status(503).json({ error: 'BLOB_READ_WRITE_TOKEN is not configured.' });
+        if (!isBlobConfigured(req)) {
+          res.status(503).json({ error: 'Vercel Blob storage is not configured.' });
           return;
         }
-        await del(url);
+        await del(url, getBlobAuthOptions(req));
         res.json({ ok: true });
         return;
       }

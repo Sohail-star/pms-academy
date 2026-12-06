@@ -568,6 +568,7 @@ export function writeAllToDb(db: DatabaseSync, data: AcademyStoreData): void {
     insertConfig.run('aboutContent', JSON.stringify(data.aboutContent), nowIso);
     insertConfig.run('siteSettings', JSON.stringify(data.siteSettings), nowIso);
     insertConfig.run('websiteControls', JSON.stringify(data.siteSettings.controls), nowIso);
+    insertConfig.run('seed_completed', 'true', nowIso);
 
     db.exec('COMMIT');
   } catch (err) {
@@ -781,10 +782,30 @@ export function readAllFromDb(db: DatabaseSync): AcademyStoreData {
 }
 
 async function seedDatabaseIfEmpty(db: DatabaseSync): Promise<void> {
+  const seedFlag = db
+    .prepare(`SELECT value_json FROM site_config WHERE key = 'seed_completed'`)
+    .get() as { value_json: string } | undefined;
   const row = db.prepare(`SELECT COUNT(*) AS cnt FROM site_config`).get() as { cnt: number };
+  const adminCountRow = db.prepare(`SELECT COUNT(*) AS cnt FROM admin_users`).get() as { cnt: number };
+  const coursesCountRow = db.prepare(`SELECT COUNT(*) AS cnt FROM courses`).get() as { cnt: number };
+  const projectsCountRow = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM student_projects`)
+    .get() as { cnt: number };
+  const storiesCountRow = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM success_stories`)
+    .get() as { cnt: number };
+
+  const alreadyInitialized =
+    Boolean(seedFlag) ||
+    Number(row.cnt) > 0 ||
+    Number(adminCountRow.cnt) > 0 ||
+    Number(coursesCountRow.cnt) > 0 ||
+    Number(projectsCountRow.cnt) > 0 ||
+    Number(storiesCountRow.cnt) > 0;
+
   let initial: AcademyStoreData | null = null;
 
-  if (Number(row.cnt) === 0) {
+  if (!alreadyInitialized) {
     if (fs.existsSync(LEGACY_STORE_FILE_PATH)) {
       const content = await fsPromises.readFile(LEGACY_STORE_FILE_PATH, 'utf8');
       const parsed = JSON.parse(content) as Partial<AcademyStoreData>;
@@ -792,10 +813,13 @@ async function seedDatabaseIfEmpty(db: DatabaseSync): Promise<void> {
     } else {
       initial = createInitialStoreData();
     }
+  } else if (!seedFlag) {
+    db.prepare(
+      `INSERT OR IGNORE INTO site_config (key, value_json, updated_at) VALUES (?, ?, ?)`
+    ).run('seed_completed', 'true', new Date().toISOString());
   }
 
   // Support optional environment bootstrap for Super Admin if none exists yet
-  const adminCountRow = db.prepare(`SELECT COUNT(*) AS cnt FROM admin_users`).get() as { cnt: number };
   if (Number(adminCountRow.cnt) === 0) {
     const envEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
     const envPass = process.env.ADMIN_INITIAL_PASSWORD;
@@ -828,6 +852,64 @@ async function seedDatabaseIfEmpty(db: DatabaseSync): Promise<void> {
   if (initial) {
     writeAllToDb(db, initial);
   }
+}
+
+export type DeletableEntityTable =
+  | 'courses'
+  | 'success_stories'
+  | 'student_projects'
+  | 'student_reviews'
+  | 'admissions'
+  | 'gallery_items'
+  | 'contact_inquiries';
+
+const ALLOWED_DELETE_TABLES: ReadonlySet<DeletableEntityTable> = new Set([
+  'courses',
+  'success_stories',
+  'student_projects',
+  'student_reviews',
+  'admissions',
+  'gallery_items',
+  'contact_inquiries',
+]);
+
+export function deleteRecordByIdFromDb(
+  db: DatabaseSync,
+  table: DeletableEntityTable,
+  id: string
+): boolean {
+  if (!ALLOWED_DELETE_TABLES.has(table)) {
+    throw new Error(`Unsupported delete table: ${table}`);
+  }
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(id);
+    db.exec('COMMIT');
+    return Number(result.changes) > 0;
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Ignore secondary rollback failure
+    }
+    throw err;
+  }
+}
+
+export function checkpointAndCloseDatabase(): void {
+  if (!dbInstance) return;
+  try {
+    dbInstance.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // Ignore checkpoint errors during shutdown
+  }
+  try {
+    dbInstance.close();
+  } catch {
+    // Ignore close errors during shutdown
+  }
+  dbInstance = null;
+  initPromise = null;
 }
 
 export async function getDatabase(): Promise<DatabaseSync> {

@@ -7,7 +7,7 @@ import { useAcademy } from '../context/AcademyContext';
 import { CourseCategory } from '../types/academy';
 
 export function CoursesPage() {
-  const { courses, siteSettings } = useAcademy();
+  const { courses, siteSettings, publicLoaded } = useAcademy();
   const { controls } = siteSettings;
   const [selectedCategory, setSelectedCategory] = useState<'All' | CourseCategory>('All');
   const [searchQuery, setSearchQuery] = useState('');
@@ -174,7 +174,7 @@ export function CoursesPage() {
         </div>
 
         {/* Grid / Loading / Empty States */}
-        {isLoading ? (
+        {!publicLoaded || isLoading ? (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6" aria-busy="true">
             {[1, 2, 3].map((slot) => (
               <div

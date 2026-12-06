@@ -25,7 +25,14 @@ import {
   verifyCsrf,
   verifyPassword,
 } from './server/security.ts';
-import { UPLOAD_DIR, checkDatabaseHealth, mutateStore, readStore } from './server/store.ts';
+import {
+  UPLOAD_DIR,
+  checkDatabaseHealth,
+  deleteRecordFromStore,
+  mutateStore,
+  readStore,
+  shutdownDatabase,
+} from './server/store.ts';
 import {
   ADMISSION_STATUSES,
   AVATAR_TONES,
@@ -120,10 +127,18 @@ async function startServer(): Promise<void> {
 
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
+  app.set('etag', false);
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     next();
   });
 
@@ -1044,16 +1059,12 @@ async function startServer(): Promise<void> {
   app.delete('/api/admin/courses/:id', requireAdmin, requireCsrf, async (req, res, next) => {
     try {
       const id = sanitizeString(req.params.id, 80);
-      const removed = await mutateStore((store) => {
-        const before = store.courses.length;
-        store.courses = store.courses.filter((c) => c.id !== id);
-        return store.courses.length !== before;
-      });
+      const removed = await deleteRecordFromStore('courses', id);
       if (!removed) {
         res.status(404).json({ error: 'Course not found.' });
         return;
       }
-      res.json({ ok: true });
+      res.json({ ok: true, id });
     } catch (err) {
       next(err);
     }
@@ -1185,16 +1196,12 @@ async function startServer(): Promise<void> {
   app.delete('/api/admin/admissions/:id', requireAdmin, requireCsrf, async (req, res, next) => {
     try {
       const id = sanitizeString(req.params.id, 80);
-      const removed = await mutateStore((store) => {
-        const before = store.admissions.length;
-        store.admissions = store.admissions.filter((a) => a.id !== id);
-        return store.admissions.length !== before;
-      });
+      const removed = await deleteRecordFromStore('admissions', id);
       if (!removed) {
         res.status(404).json({ error: 'Admission record not found.' });
         return;
       }
-      res.json({ ok: true });
+      res.json({ ok: true, id });
     } catch (err) {
       next(err);
     }
@@ -1345,16 +1352,12 @@ async function startServer(): Promise<void> {
   app.delete('/api/admin/stories/:id', requireAdmin, requireCsrf, async (req, res, next) => {
     try {
       const id = sanitizeString(req.params.id, 80);
-      const removed = await mutateStore((store) => {
-        const before = store.stories.length;
-        store.stories = store.stories.filter((s) => s.id !== id);
-        return store.stories.length !== before;
-      });
+      const removed = await deleteRecordFromStore('success_stories', id);
       if (!removed) {
         res.status(404).json({ error: 'Success story not found.' });
         return;
       }
-      res.json({ ok: true });
+      res.json({ ok: true, id });
     } catch (err) {
       next(err);
     }
@@ -1506,16 +1509,12 @@ async function startServer(): Promise<void> {
   app.delete('/api/admin/projects/:id', requireAdmin, requireCsrf, async (req, res, next) => {
     try {
       const id = sanitizeString(req.params.id, 80);
-      const removed = await mutateStore((store) => {
-        const before = store.projects.length;
-        store.projects = store.projects.filter((p) => p.id !== id);
-        return store.projects.length !== before;
-      });
+      const removed = await deleteRecordFromStore('student_projects', id);
       if (!removed) {
         res.status(404).json({ error: 'Project not found.' });
         return;
       }
-      res.json({ ok: true });
+      res.json({ ok: true, id });
     } catch (err) {
       next(err);
     }
@@ -1701,16 +1700,12 @@ async function startServer(): Promise<void> {
   app.delete('/api/admin/reviews/:id', requireAdmin, requireCsrf, async (req, res, next) => {
     try {
       const id = sanitizeString(req.params.id, 80);
-      const removed = await mutateStore((store) => {
-        const before = store.reviews.length;
-        store.reviews = store.reviews.filter((r) => r.id !== id);
-        return store.reviews.length !== before;
-      });
+      const removed = await deleteRecordFromStore('student_reviews', id);
       if (!removed) {
         res.status(404).json({ error: 'Review not found.' });
         return;
       }
-      res.json({ ok: true });
+      res.json({ ok: true, id });
     } catch (err) {
       next(err);
     }
@@ -1819,16 +1814,12 @@ async function startServer(): Promise<void> {
   app.delete('/api/admin/gallery/:id', requireAdmin, requireCsrf, async (req, res, next) => {
     try {
       const id = sanitizeString(req.params.id, 80);
-      const removed = await mutateStore((store) => {
-        const before = store.gallery.length;
-        store.gallery = store.gallery.filter((g) => g.id !== id);
-        return store.gallery.length !== before;
-      });
+      const removed = await deleteRecordFromStore('gallery_items', id);
       if (!removed) {
         res.status(404).json({ error: 'Gallery item not found.' });
         return;
       }
-      res.json({ ok: true });
+      res.json({ ok: true, id });
     } catch (err) {
       next(err);
     }
@@ -1905,16 +1896,12 @@ async function startServer(): Promise<void> {
   app.delete('/api/admin/inquiries/:id', requireAdmin, requireCsrf, async (req, res, next) => {
     try {
       const id = sanitizeString(req.params.id, 80);
-      const removed = await mutateStore((store) => {
-        const before = store.contactInquiries.length;
-        store.contactInquiries = store.contactInquiries.filter((i) => i.id !== id);
-        return store.contactInquiries.length !== before;
-      });
+      const removed = await deleteRecordFromStore('contact_inquiries', id);
       if (!removed) {
         res.status(404).json({ error: 'Inquiry not found.' });
         return;
       }
-      res.json({ ok: true });
+      res.json({ ok: true, id });
     } catch (err) {
       next(err);
     }
@@ -2360,9 +2347,19 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.listen(port, '0.0.0.0', () => {
+  const server = app.listen(port, '0.0.0.0', () => {
     console.log(`PMS Academy server listening on http://0.0.0.0:${port}`);
   });
+
+  const handleShutdown = async (signal: string) => {
+    console.log(`Received ${signal}, flushing database...`);
+    server.close();
+    await shutdownDatabase();
+    process.exit(0);
+  };
+
+  process.once('SIGINT', () => void handleShutdown('SIGINT'));
+  process.once('SIGTERM', () => void handleShutdown('SIGTERM'));
 }
 
 startServer().catch((err) => {

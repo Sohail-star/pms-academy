@@ -5,7 +5,7 @@ import { useAcademy } from '../context/AcademyContext';
 
 export function CourseDetailsPage() {
   const { slug } = useParams<{ slug: string }>();
-  const { courses, siteSettings } = useAcademy();
+  const { courses, siteSettings, publicLoaded } = useAcademy();
   const { controls } = siteSettings;
 
   if (!controls.showCoursesSection) {
@@ -42,6 +42,17 @@ export function CourseDetailsPage() {
   }
 
   const course = courses.find((c) => c.slug === slug && c.published);
+
+  if (!publicLoaded && !course) {
+    return (
+      <div className="bg-white dark:bg-[#0B1320] min-h-[75vh] transition-colors">
+        <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-14">
+          <div className="h-8 w-40 rounded-lg bg-[#EAF5FF] dark:bg-[#111C2E] animate-pulse mb-6" />
+          <div className="h-64 rounded-2xl bg-[#F5F9FD] dark:bg-[#111C2E] border border-[#DCEBFA] dark:border-[#243652] animate-pulse" />
+        </section>
+      </div>
+    );
+  }
 
   if (!course) {
     return (

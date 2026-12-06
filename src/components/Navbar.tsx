@@ -39,16 +39,16 @@ export function Navbar() {
   const adminTarget = adminAuth.authenticated ? '/admin' : '/admin/login';
 
   return (
-    <header className="sticky top-0 z-40 h-16 bg-white/95 dark:bg-[#0F1829]/95 backdrop-blur-md border-b border-[#DCEBFA] dark:border-[#243652] transition-colors">
-      <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-3 xl:gap-6">
+    <header className="sticky top-0 z-40 h-16 bg-white dark:bg-[#0F1829] border-b border-[#DCEBFA] dark:border-[#243652] transition-colors">
+      <div className="max-w-7xl mx-auto h-full px-3.5 sm:px-6 lg:px-8 flex items-center justify-between gap-2 sm:gap-3 xl:gap-6">
         {/* Zone 1: Brand wordmark (single-line) */}
         <Link
           to="/"
-          className="flex items-center gap-2.5 min-w-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#1677D2] rounded-lg"
+          className="flex items-center gap-2 sm:gap-2.5 min-w-0 bg-transparent active:bg-transparent focus:bg-transparent focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#1677D2] rounded-lg"
           onClick={() => setMobileOpen(false)}
         >
-          <AcademyLogo className="w-8 h-8 shrink-0" logoUrl={siteSettings.logoUrl} />
-          <span className="font-display font-bold text-lg tracking-tight text-[#173B63] dark:text-slate-100 truncate max-w-[140px] sm:max-w-[220px] lg:max-w-none">
+          <AcademyLogo className="w-8 h-8 shrink-0 bg-transparent" logoUrl={siteSettings.logoUrl} />
+          <span className="font-display font-bold text-base sm:text-lg tracking-tight text-[#173B63] dark:text-slate-100 truncate max-w-[155px] sm:max-w-[220px] lg:max-w-none">
             {siteSettings.academyName}
           </span>
         </Link>
@@ -89,7 +89,7 @@ export function Navbar() {
         </nav>
 
         {/* Zone 3: Theme Toggle + Super Admin Access + Primary Action + Mobile Menu */}
-        <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
           <ThemeToggleSwitch compact />
 
           <Link
@@ -116,7 +116,7 @@ export function Navbar() {
           <button
             type="button"
             onClick={() => setMobileOpen((prev) => !prev)}
-            className="lg:hidden inline-flex items-center justify-center w-10 h-10 rounded-xl border border-[#DCEBFA] dark:border-[#243652] text-[#173B63] dark:text-slate-100 hover:bg-[#EAF5FF] dark:hover:bg-[#17263D] transition-colors"
+            className="lg:hidden inline-flex items-center justify-center w-9 h-9 sm:w-10 sm:h-10 rounded-xl border border-[#DCEBFA] dark:border-[#243652] bg-white dark:bg-[#17263D] text-[#173B63] dark:text-slate-100 hover:bg-[#EAF5FF] dark:hover:bg-[#1E314E] transition-colors"
             aria-label={mobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
             aria-expanded={mobileOpen}
           >

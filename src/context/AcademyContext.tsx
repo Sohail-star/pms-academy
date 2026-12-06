@@ -1,13 +1,8 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   INITIAL_ABOUT_CONTENT,
-  INITIAL_COURSES,
-  INITIAL_GALLERY_ITEMS,
   INITIAL_HOMEPAGE_CONTENT,
-  INITIAL_PROJECTS,
-  INITIAL_REVIEWS,
   INITIAL_SITE_SETTINGS,
-  INITIAL_SUCCESS_STORIES,
   INITIAL_WEBSITE_CONTROLS,
 } from '../data/academyData';
 import { apiRequest } from '../lib/api';
@@ -98,17 +93,21 @@ interface AcademyContextValue {
 const AcademyContext = createContext<AcademyContextValue | undefined>(undefined);
 
 export function AcademyProvider({ children }: { children: React.ReactNode }) {
-  const [courses, setCourses] = useState<Course[]>(INITIAL_COURSES);
-  const [stories, setStories] = useState<SuccessStory[]>(INITIAL_SUCCESS_STORIES);
-  const [projects, setProjects] = useState<StudentProject[]>(INITIAL_PROJECTS);
-  const [reviews, setReviews] = useState<StudentReview[]>(INITIAL_REVIEWS);
-  const [gallery, setGallery] = useState<GalleryItem[]>(INITIAL_GALLERY_ITEMS);
+  const [courses, setCourses] = useState<Course[]>([]);
+  const [stories, setStories] = useState<SuccessStory[]>([]);
+  const [projects, setProjects] = useState<StudentProject[]>([]);
+  const [reviews, setReviews] = useState<StudentReview[]>([]);
+  const [gallery, setGallery] = useState<GalleryItem[]>([]);
   const [homepageContent, setHomepageContent] = useState<HomepageContent>(INITIAL_HOMEPAGE_CONTENT);
   const [aboutContent, setAboutContent] = useState<AboutContent>(INITIAL_ABOUT_CONTENT);
   const [siteSettings, setSiteSettings] = useState<SiteSettings>(INITIAL_SITE_SETTINGS);
   const [admissions, setAdmissions] = useState<AdmissionApplication[]>([]);
   const [contactInquiries, setContactInquiries] = useState<ContactInquiry[]>([]);
   const [publicLoaded, setPublicLoaded] = useState(false);
+
+  const mutationEpochRef = useRef(0);
+  const publicReqSeqRef = useRef(0);
+  const adminReqSeqRef = useRef(0);
 
   const [adminAuth, setAdminAuth] = useState<AdminAuthState>({
     checked: false,
@@ -171,8 +170,13 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
   });
 
   const refreshPublicData = useCallback(async () => {
+    const startEpoch = mutationEpochRef.current;
+    const reqSeq = ++publicReqSeqRef.current;
     try {
       const data = await apiRequest<AcademyBootstrapPayload>('/api/public/bootstrap');
+      if (startEpoch !== mutationEpochRef.current || reqSeq !== publicReqSeqRef.current) {
+        return;
+      }
       setCourses(data.courses);
       setStories(data.stories);
       setProjects(data.projects);
@@ -182,14 +186,19 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
       setAboutContent(mergeAbout(data.aboutContent));
       setSiteSettings(mergeSettings(data.siteSettings));
     } catch {
-      // Keep default seeded display fallback if network temporarily fails
+      // Do not repopulate deleted sample records on transient network failure
     } finally {
       setPublicLoaded(true);
     }
   }, []);
 
   const refreshAdminData = useCallback(async () => {
+    const reqSeq = ++adminReqSeqRef.current;
     const data = await apiRequest<AdminBootstrapPayload>('/api/admin/bootstrap');
+    if (reqSeq !== adminReqSeqRef.current) {
+      return;
+    }
+    mutationEpochRef.current += 1;
     setCourses(data.courses);
     setStories(data.stories);
     setProjects(data.projects);
@@ -201,6 +210,7 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
     setAdmissions(data.admissions);
     setContactInquiries(data.contactInquiries);
     setAdminAuth({ checked: true, authenticated: true, email: data.adminEmail });
+    setPublicLoaded(true);
   }, []);
 
   const checkAdminAuth = useCallback(async (): Promise<boolean> => {
@@ -223,6 +233,7 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const logoutAdmin = useCallback(async () => {
+    mutationEpochRef.current += 1;
     await apiRequest('/api/admin/auth/logout', { method: 'POST', body: {} });
     setAdminAuth({ checked: true, authenticated: false, email: '' });
     setAdmissions([]);
@@ -302,6 +313,7 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
 
   // Protected Admin CRUD
   const addCourse = async (course: Omit<Course, 'id' | 'slug'>) => {
+    mutationEpochRef.current += 1;
     const created = await apiRequest<Course>('/api/admin/courses', {
       method: 'POST',
       body: course,
@@ -315,6 +327,7 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
   };
 
   const updateCourse = async (id: string, updates: Partial<Course>) => {
+    mutationEpochRef.current += 1;
     const updated = await apiRequest<Course>(`/api/admin/courses/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: updates,
@@ -323,11 +336,14 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
   };
 
   const deleteCourse = async (id: string) => {
+    mutationEpochRef.current += 1;
     await apiRequest(`/api/admin/courses/${encodeURIComponent(id)}`, { method: 'DELETE', body: {} });
     setCourses((prev) => prev.filter((c) => c.id !== id));
+    await refreshAdminData();
   };
 
   const addStory = async (story: Omit<SuccessStory, 'id' | 'initials'>) => {
+    mutationEpochRef.current += 1;
     const created = await apiRequest<SuccessStory>('/api/admin/stories', {
       method: 'POST',
       body: story,
@@ -336,6 +352,7 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
   };
 
   const updateStory = async (id: string, updates: Partial<SuccessStory>) => {
+    mutationEpochRef.current += 1;
     const updated = await apiRequest<SuccessStory>(`/api/admin/stories/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: updates,
@@ -344,11 +361,14 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
   };
 
   const deleteStory = async (id: string) => {
+    mutationEpochRef.current += 1;
     await apiRequest(`/api/admin/stories/${encodeURIComponent(id)}`, { method: 'DELETE', body: {} });
     setStories((prev) => prev.filter((s) => s.id !== id));
+    await refreshAdminData();
   };
 
   const addProject = async (project: Omit<StudentProject, 'id'>) => {
+    mutationEpochRef.current += 1;
     const created = await apiRequest<StudentProject>('/api/admin/projects', {
       method: 'POST',
       body: project,
@@ -357,6 +377,7 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
   };
 
   const updateProject = async (id: string, updates: Partial<StudentProject>) => {
+    mutationEpochRef.current += 1;
     const updated = await apiRequest<StudentProject>(`/api/admin/projects/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: updates,
@@ -365,11 +386,14 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
   };
 
   const deleteProject = async (id: string) => {
+    mutationEpochRef.current += 1;
     await apiRequest(`/api/admin/projects/${encodeURIComponent(id)}`, { method: 'DELETE', body: {} });
     setProjects((prev) => prev.filter((p) => p.id !== id));
+    await refreshAdminData();
   };
 
   const moderateReview = async (id: string, status: ReviewModerationStatus) => {
+    mutationEpochRef.current += 1;
     const updated = await apiRequest<StudentReview>(`/api/admin/reviews/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: { status },
@@ -378,6 +402,7 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
   };
 
   const updateReview = async (id: string, updates: Partial<StudentReview>) => {
+    mutationEpochRef.current += 1;
     const updated = await apiRequest<StudentReview>(`/api/admin/reviews/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: updates,
@@ -386,11 +411,14 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
   };
 
   const deleteReview = async (id: string) => {
+    mutationEpochRef.current += 1;
     await apiRequest(`/api/admin/reviews/${encodeURIComponent(id)}`, { method: 'DELETE', body: {} });
     setReviews((prev) => prev.filter((r) => r.id !== id));
+    await refreshAdminData();
   };
 
   const updateAdmissionStatus = async (id: string, status: AdmissionStatus, adminNotes?: string) => {
+    mutationEpochRef.current += 1;
     const updated = await apiRequest<AdmissionApplication>(
       `/api/admin/admissions/${encodeURIComponent(id)}`,
       {
@@ -402,11 +430,14 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
   };
 
   const deleteAdmission = async (id: string) => {
+    mutationEpochRef.current += 1;
     await apiRequest(`/api/admin/admissions/${encodeURIComponent(id)}`, { method: 'DELETE', body: {} });
     setAdmissions((prev) => prev.filter((a) => a.id !== id));
+    await refreshAdminData();
   };
 
   const addGalleryItem = async (item: Omit<GalleryItem, 'id' | 'createdAt'>) => {
+    mutationEpochRef.current += 1;
     const created = await apiRequest<GalleryItem>('/api/admin/gallery', {
       method: 'POST',
       body: item,
@@ -415,6 +446,7 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
   };
 
   const updateGalleryItem = async (id: string, updates: Partial<GalleryItem>) => {
+    mutationEpochRef.current += 1;
     const updated = await apiRequest<GalleryItem>(`/api/admin/gallery/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: updates,
@@ -423,11 +455,14 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
   };
 
   const deleteGalleryItem = async (id: string) => {
+    mutationEpochRef.current += 1;
     await apiRequest(`/api/admin/gallery/${encodeURIComponent(id)}`, { method: 'DELETE', body: {} });
     setGallery((prev) => prev.filter((g) => g.id !== id));
+    await refreshAdminData();
   };
 
   const updateInquiryStatus = async (id: string, status: 'New' | 'Reviewed') => {
+    mutationEpochRef.current += 1;
     const updated = await apiRequest<ContactInquiry>(
       `/api/admin/inquiries/${encodeURIComponent(id)}`,
       { method: 'PATCH', body: { status } }
@@ -439,6 +474,7 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
     id: string,
     updates: { status?: 'New' | 'Reviewed'; adminReply?: string }
   ) => {
+    mutationEpochRef.current += 1;
     const updated = await apiRequest<ContactInquiry>(
       `/api/admin/inquiries/${encodeURIComponent(id)}`,
       { method: 'PATCH', body: updates }
@@ -447,11 +483,14 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
   };
 
   const deleteInquiry = async (id: string) => {
+    mutationEpochRef.current += 1;
     await apiRequest(`/api/admin/inquiries/${encodeURIComponent(id)}`, { method: 'DELETE', body: {} });
     setContactInquiries((prev) => prev.filter((i) => i.id !== id));
+    await refreshAdminData();
   };
 
   const updateHomepageContent = async (updates: HomepageContent) => {
+    mutationEpochRef.current += 1;
     const updated = await apiRequest<HomepageContent>('/api/admin/homepage', {
       method: 'PUT',
       body: updates,
@@ -460,6 +499,7 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
   };
 
   const updateAboutContent = async (updates: AboutContent) => {
+    mutationEpochRef.current += 1;
     const updated = await apiRequest<AboutContent>('/api/admin/about', {
       method: 'PUT',
       body: updates,
@@ -468,6 +508,7 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
   };
 
   const updateSiteSettings = async (updates: SiteSettings) => {
+    mutationEpochRef.current += 1;
     const updated = await apiRequest<SiteSettings>('/api/admin/settings', {
       method: 'PUT',
       body: updates,
@@ -476,6 +517,7 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
   };
 
   const updateWebsiteControls = async (controls: WebsiteControls) => {
+    mutationEpochRef.current += 1;
     const updated = await apiRequest<WebsiteControls>('/api/admin/controls', {
       method: 'PUT',
       body: controls,

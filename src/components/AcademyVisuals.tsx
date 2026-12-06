@@ -34,7 +34,7 @@ export function AcademyLogo({
         alt="Academy logo"
         referrerPolicy="no-referrer"
         onError={() => setImgError(true)}
-        className={`${className} rounded-lg object-contain shrink-0`}
+        className={`${className} bg-transparent rounded-lg object-contain shrink-0`}
       />
     );
   }
@@ -44,12 +44,12 @@ export function AcademyLogo({
       viewBox="0 0 48 48"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
-      className={className}
+      className={`${className} bg-transparent shrink-0`}
       aria-hidden="true"
     >
       <path
         d="M24 9L8 16.5L24 24L40 16.5L24 9Z"
-        fill="#173B63"
+        fill="#1677D2"
       />
       <path
         d="M14 20.5V27.5C14 27.5 18.5 31 24 31C29.5 31 34 27.5 34 27.5V20.5L24 25.2L14 20.5Z"

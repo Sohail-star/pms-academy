@@ -25,6 +25,7 @@ export async function apiRequest<T>(
     method,
     headers,
     credentials: 'include',
+    cache: 'no-store',
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
 

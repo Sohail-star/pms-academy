@@ -126,6 +126,7 @@ export function AdminDashboardPage() {
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ text: string; isError: boolean } | null>(null);
 
   // Filters & Category Manager
@@ -964,9 +965,9 @@ export function AdminDashboardPage() {
         }`}
       >
         <div className="flex flex-col min-h-0 flex-1">
-          <div className="h-16 px-5 border-b border-[#DCEBFA] dark:border-[#243652] flex items-center justify-between shrink-0">
-            <Link to="/" className="flex items-center gap-2.5">
-              <AcademyLogo className="w-7 h-7" logoUrl={siteSettings.logoUrl} />
+          <div className="h-16 px-5 border-b border-[#DCEBFA] dark:border-[#243652] flex items-center justify-between gap-2 shrink-0">
+            <Link to="/" className="flex items-center gap-2.5 min-w-0 bg-transparent">
+              <AcademyLogo className="w-7 h-7 shrink-0 bg-transparent" logoUrl={siteSettings.logoUrl} />
               <div className="min-w-0">
                 <span className="font-display font-bold text-base text-[#173B63] dark:text-white block leading-tight truncate">
                   {siteSettings.academyName}
@@ -1063,29 +1064,29 @@ export function AdminDashboardPage() {
       {/* Main Content */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Top Bar */}
-        <header className="sticky top-0 z-30 h-16 bg-white dark:bg-[#111C2E] border-b border-[#DCEBFA] dark:border-[#243652] px-4 sm:px-8 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="sticky top-0 z-30 h-16 bg-white dark:bg-[#111C2E] border-b border-[#DCEBFA] dark:border-[#243652] px-3 sm:px-8 flex items-center justify-between gap-2 sm:gap-3">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setSidebarOpen(true)}
-              className="lg:hidden p-2 rounded-xl border border-[#DCEBFA] dark:border-[#243652] text-[#173B63] dark:text-slate-200"
+              className="lg:hidden p-2 rounded-xl border border-[#DCEBFA] dark:border-[#243652] text-[#173B63] dark:text-slate-200 shrink-0"
               aria-label="Open admin menu"
             >
               <Menu className="w-5 h-5" />
             </button>
-            <div className="flex items-center gap-2 text-sm text-[#173B63]/70 dark:text-slate-400 truncate">
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[#EAF5FF] dark:bg-[#172C49] text-[#1677D2] dark:text-[#69B7F7] text-xs font-semibold shrink-0">
+            <div className="flex items-center gap-2 text-sm text-[#173B63]/70 dark:text-slate-400 min-w-0">
+              <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[#EAF5FF] dark:bg-[#172C49] text-[#1677D2] dark:text-[#69B7F7] text-xs font-semibold shrink-0">
                 <ShieldCheck className="w-3.5 h-3.5" />
                 Super Admin
               </span>
-              <span aria-hidden="true">/</span>
+              <span aria-hidden="true" className="hidden sm:inline">/</span>
               <span className="font-semibold text-[#173B63] dark:text-white truncate">
                 {TAB_ITEMS.find((t) => t.id === activeTab)?.label}
               </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
             <ThemeToggleSwitch compact />
 
             <Link
@@ -1698,16 +1699,20 @@ export function AdminDashboardPage() {
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={deletingId === course.id}
                                   onClick={async () => {
+                                    setDeletingId(course.id);
                                     try {
                                       await deleteCourse(course.id);
-                                      notify(`Deleted "${course.title}".`);
+                                      notify(`Permanently deleted "${course.title}".`);
                                     } catch (err) {
                                       notify(err instanceof Error ? err.message : 'Unable to delete course.', true);
+                                    } finally {
+                                      setDeletingId((cur) => (cur === course.id ? null : cur));
                                     }
                                   }}
                                   aria-label={`Delete ${course.title}`}
-                                  className="p-2 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/60"
+                                  className="p-2 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/60 disabled:opacity-50"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
@@ -1867,16 +1872,20 @@ export function AdminDashboardPage() {
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={deletingId === app.id}
                                   onClick={async () => {
+                                    setDeletingId(app.id);
                                     try {
                                       await deleteAdmission(app.id);
-                                      notify('Deleted admission application.');
+                                      notify('Permanently deleted admission application.');
                                     } catch (err) {
                                       notify(err instanceof Error ? err.message : 'Unable to delete application.', true);
+                                    } finally {
+                                      setDeletingId((cur) => (cur === app.id ? null : cur));
                                     }
                                   }}
                                   aria-label={`Delete ${app.fullName}`}
-                                  className="p-2 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/60"
+                                  className="p-2 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/60 disabled:opacity-50"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
@@ -2151,17 +2160,21 @@ export function AdminDashboardPage() {
                         </button>
                         <button
                           type="button"
+                          disabled={deletingId === story.id}
                           onClick={async () => {
+                            setDeletingId(story.id);
                             try {
                               await deleteStory(story.id);
-                              notify('Deleted story.');
+                              notify(`Permanently deleted "${story.studentName}" success story.`);
                             } catch (err) {
                               notify(err instanceof Error ? err.message : 'Unable to delete story.', true);
+                            } finally {
+                              setDeletingId((cur) => (cur === story.id ? null : cur));
                             }
                           }}
-                          className="px-3 py-1.5 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/70 text-xs font-semibold text-red-700 dark:text-red-300"
+                          className="px-3 py-1.5 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/70 text-xs font-semibold text-red-700 dark:text-red-300 disabled:opacity-50"
                         >
-                          Delete
+                          {deletingId === story.id ? 'Deleting...' : 'Delete'}
                         </button>
                       </div>
                     </div>
@@ -2289,15 +2302,19 @@ export function AdminDashboardPage() {
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={deletingId === project.id}
                                   onClick={async () => {
+                                    setDeletingId(project.id);
                                     try {
                                       await deleteProject(project.id);
-                                      notify('Removed project.');
+                                      notify(`Permanently deleted "${project.title}".`);
                                     } catch (err) {
                                       notify(err instanceof Error ? err.message : 'Unable to delete project.', true);
+                                    } finally {
+                                      setDeletingId((cur) => (cur === project.id ? null : cur));
                                     }
                                   }}
-                                  className="p-2 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300"
+                                  className="p-2 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 disabled:opacity-50"
                                   aria-label={`Delete ${project.title}`}
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
@@ -2515,18 +2532,22 @@ export function AdminDashboardPage() {
                         </button>
                         <button
                           type="button"
+                          disabled={deletingId === rev.id}
                           onClick={async () => {
+                            setDeletingId(rev.id);
                             try {
                               await deleteReview(rev.id);
-                              notify('Review deleted.');
+                              notify('Permanently deleted review.');
                             } catch (err) {
                               notify(err instanceof Error ? err.message : 'Unable to delete review.', true);
+                            } finally {
+                              setDeletingId((cur) => (cur === rev.id ? null : cur));
                             }
                           }}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/70 text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/60"
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/70 text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/60 disabled:opacity-50"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
-                          Delete
+                          {deletingId === rev.id ? 'Deleting...' : 'Delete'}
                         </button>
                       </div>
                     </div>

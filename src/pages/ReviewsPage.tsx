@@ -6,7 +6,7 @@ import { PageHeader, StarRating } from '../components/PageHeader';
 import { useAcademy } from '../context/AcademyContext';
 
 export function ReviewsPage() {
-  const { reviews, courses, siteSettings, addReview } = useAcademy();
+  const { reviews, courses, siteSettings, addReview, publicLoaded } = useAcademy();
   const { controls } = siteSettings;
   const publishedReviews = reviews.filter((r) => r.published);
 
@@ -127,7 +127,16 @@ export function ReviewsPage() {
               Recent Student Reviews
             </h2>
 
-            {publishedReviews.length === 0 ? (
+            {!publicLoaded ? (
+              <div className="space-y-4" aria-busy="true">
+                {[1, 2, 3].map((slot) => (
+                  <div
+                    key={slot}
+                    className="rounded-2xl border border-[#DCEBFA] dark:border-[#243652] bg-[#F5F9FD] dark:bg-[#111C2E] h-32 animate-pulse"
+                  />
+                ))}
+              </div>
+            ) : publishedReviews.length === 0 ? (
               <div className="rounded-2xl border border-[#DCEBFA] dark:border-[#243652] bg-[#F5F9FD] dark:bg-[#111C2E] p-10 text-center">
                 <p className="font-display font-semibold text-[#173B63] dark:text-white">No reviews published yet</p>
                 <p className="text-sm text-[#173B63]/70 dark:text-slate-400 mt-1">

@@ -16,7 +16,7 @@ const PROJECT_CATEGORIES: ('All' | ProjectCategory)[] = [
 ];
 
 export function StudentProjectsPage() {
-  const { projects, siteSettings } = useAcademy();
+  const { projects, siteSettings, publicLoaded } = useAcademy();
   const { controls } = siteSettings;
   const [selectedCategory, setSelectedCategory] = useState<'All' | ProjectCategory>('All');
   const [activeProject, setActiveProject] = useState<StudentProject | null>(null);
@@ -134,7 +134,16 @@ export function StudentProjectsPage() {
         </div>
 
         {/* Projects Grid */}
-        {filteredProjects.length === 0 ? (
+        {!publicLoaded ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6" aria-busy="true">
+            {[1, 2, 3].map((slot) => (
+              <div
+                key={slot}
+                className="rounded-2xl border border-[#DCEBFA] dark:border-[#243652] bg-[#F5F9FD] dark:bg-[#111C2E] h-96 animate-pulse"
+              />
+            ))}
+          </div>
+        ) : filteredProjects.length === 0 ? (
           <div className="rounded-2xl border border-[#DCEBFA] dark:border-[#243652] bg-[#F5F9FD] dark:bg-[#111C2E] p-12 text-center max-w-md mx-auto space-y-3">
             <h2 className="font-display font-bold text-lg text-[#173B63] dark:text-white">
               No projects in this category yet

@@ -60,6 +60,7 @@ export function AdminGalleryTab({ notify }: TabProps) {
   const [imageUrl, setImageUrl] = useState('');
   const [uploading, setUploading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const handleFileChange = async (file: File | undefined) => {
     if (!file) return;
@@ -256,18 +257,22 @@ export function AdminGalleryTab({ notify }: TabProps) {
                 </button>
                 <button
                   type="button"
+                  disabled={deletingId === item.id}
                   onClick={async () => {
+                    setDeletingId(item.id);
                     try {
                       await deleteGalleryItem(item.id);
-                      notify('Gallery item deleted.');
+                      notify('Permanently deleted gallery item.');
                     } catch (err) {
                       notify(err instanceof Error ? err.message : 'Unable to delete gallery item.', true);
+                    } finally {
+                      setDeletingId((cur) => (cur === item.id ? null : cur));
                     }
                   }}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/70 text-xs font-semibold text-red-700 dark:text-red-300"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/70 text-xs font-semibold text-red-700 dark:text-red-300 disabled:opacity-50"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                  Delete
+                  {deletingId === item.id ? 'Deleting...' : 'Delete'}
                 </button>
               </div>
             </div>
@@ -1490,6 +1495,7 @@ export function AdminContactTab({ notify }: TabProps) {
   } = useAcademy();
   const [form, setForm] = useState<SiteSettings>(siteSettings);
   const [saving, setSaving] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [replyingId, setReplyingId] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState('');
 
@@ -1821,15 +1827,19 @@ export function AdminContactTab({ notify }: TabProps) {
                     </button>
                     <button
                       type="button"
+                      disabled={deletingId === inq.id}
                       onClick={async () => {
+                        setDeletingId(inq.id);
                         try {
                           await deleteInquiry(inq.id);
-                          notify('Inquiry deleted.');
+                          notify('Permanently deleted inquiry.');
                         } catch (err) {
                           notify(err instanceof Error ? err.message : 'Unable to delete inquiry.', true);
+                        } finally {
+                          setDeletingId((cur) => (cur === inq.id ? null : cur));
                         }
                       }}
-                      className="p-2 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300"
+                      className="p-2 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 disabled:opacity-50"
                       aria-label={`Delete inquiry from ${inq.name}`}
                     >
                       <Trash2 className="w-3.5 h-3.5" />

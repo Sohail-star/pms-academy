@@ -7,7 +7,7 @@ import { useAcademy } from '../context/AcademyContext';
 import { SuccessStory } from '../types/academy';
 
 export function SuccessStoriesPage() {
-  const { stories, siteSettings } = useAcademy();
+  const { stories, siteSettings, publicLoaded } = useAcademy();
   const { controls } = siteSettings;
   const [activeStory, setActiveStory] = useState<SuccessStory | null>(null);
 
@@ -80,7 +80,16 @@ export function SuccessStoriesPage() {
       />
 
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
-        {publishedStories.length === 0 ? (
+        {!publicLoaded ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6" aria-busy="true">
+            {[1, 2].map((slot) => (
+              <div
+                key={slot}
+                className="rounded-2xl border border-[#DCEBFA] dark:border-[#243652] bg-[#F5F9FD] dark:bg-[#111C2E] h-64 animate-pulse"
+              />
+            ))}
+          </div>
+        ) : publishedStories.length === 0 ? (
           <div className="rounded-2xl border border-[#DCEBFA] dark:border-[#243652] bg-[#F5F9FD] dark:bg-[#111C2E] p-12 text-center max-w-md mx-auto">
             <p className="font-display font-bold text-lg text-[#173B63] dark:text-white">No stories published yet</p>
             <p className="text-sm text-[#173B63]/75 dark:text-slate-300 mt-1">

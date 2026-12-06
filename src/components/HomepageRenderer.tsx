@@ -146,6 +146,7 @@ export function HomepageRenderer({
     reviews,
     homepageContent: liveHomepage,
     siteSettings,
+    publicLoaded,
   } = useAcademy();
 
   const homepageContent = overrideHomepage ?? liveHomepage;
@@ -345,7 +346,16 @@ export function HomepageRenderer({
               </Link>
             </div>
 
-            {featuredCourses.length === 0 ? (
+            {!isPreview && !publicLoaded ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6" aria-busy="true">
+                {[1, 2, 3].map((slot) => (
+                  <div
+                    key={slot}
+                    className="rounded-2xl border border-[#DCEBFA] dark:border-[#243652] bg-[#F5F9FD] dark:bg-[#111C2E] h-[380px] animate-pulse"
+                  />
+                ))}
+              </div>
+            ) : featuredCourses.length === 0 ? (
               <div className="rounded-2xl bg-[#F5F9FD] dark:bg-[#111C2E] border border-[#DCEBFA] dark:border-[#243652] p-8 text-center text-sm text-[#173B63]/75 dark:text-slate-300">
                 Featured courses are currently being updated. Check the Courses page for upcoming programs.
               </div>
@@ -387,7 +397,16 @@ export function HomepageRenderer({
               </Link>
             </div>
 
-            {featuredStories.length === 0 ? (
+            {!isPreview && !publicLoaded ? (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-6" aria-busy="true">
+                {[1, 2, 3].map((slot) => (
+                  <div
+                    key={slot}
+                    className="rounded-2xl border border-[#DCEBFA] dark:border-[#243652] bg-white dark:bg-[#111C2E] h-56 animate-pulse"
+                  />
+                ))}
+              </div>
+            ) : featuredStories.length === 0 ? (
               <div className="rounded-2xl bg-white dark:bg-[#111C2E] border border-[#DCEBFA] dark:border-[#243652] p-8 text-center text-sm text-[#173B63]/75 dark:text-slate-300">
                 Student success stories are being updated.
               </div>
@@ -469,7 +488,16 @@ export function HomepageRenderer({
               </Link>
             </div>
 
-            {featuredProjects.length === 0 ? (
+            {!isPreview && !publicLoaded ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6" aria-busy="true">
+                {[1, 2, 3].map((slot) => (
+                  <div
+                    key={slot}
+                    className="rounded-2xl border border-[#DCEBFA] dark:border-[#243652] bg-[#F5F9FD] dark:bg-[#111C2E] h-80 animate-pulse"
+                  />
+                ))}
+              </div>
+            ) : featuredProjects.length === 0 ? (
               <div className="rounded-2xl bg-[#F5F9FD] dark:bg-[#111C2E] border border-[#DCEBFA] dark:border-[#243652] p-8 text-center text-sm text-[#173B63]/75 dark:text-slate-300">
                 Student portfolio projects are being updated.
               </div>
@@ -548,7 +576,16 @@ export function HomepageRenderer({
               </Link>
             </div>
 
-            {featuredReviews.length === 0 ? (
+            {!isPreview && !publicLoaded ? (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-6" aria-busy="true">
+                {[1, 2, 3].map((slot) => (
+                  <div
+                    key={slot}
+                    className="rounded-2xl border border-[#DCEBFA] dark:border-[#243652] bg-white dark:bg-[#111C2E] h-48 animate-pulse"
+                  />
+                ))}
+              </div>
+            ) : featuredReviews.length === 0 ? (
               <div className="rounded-2xl bg-white dark:bg-[#111C2E] border border-[#DCEBFA] dark:border-[#243652] p-8 text-center text-sm text-[#173B63]/75 dark:text-slate-300">
                 Student reviews are currently being updated.
               </div>

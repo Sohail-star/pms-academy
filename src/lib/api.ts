@@ -70,13 +70,42 @@ export function fileToDataUrl(file: File): Promise<string> {
 }
 
 export async function uploadAdminImage(file: File): Promise<string> {
-  const dataBase64 = await fileToDataUrl(file);
-  const result = await apiRequest<{ url: string }>('/api/admin/upload', {
+  if (file.size === 0 || file.size > 4 * 1024 * 1024) {
+    throw new Error('Image file must be non-empty and under 4 MB.');
+  }
+
+  const response = await fetch('/api/admin/upload', {
     method: 'POST',
-    body: {
-      filename: file.name,
-      dataBase64,
+    headers: {
+      'Content-Type': file.type && file.type.startsWith('image/') ? file.type : 'application/octet-stream',
+      'X-Requested-With': 'XMLHttpRequest',
     },
+    credentials: 'include',
+    cache: 'no-store',
+    body: file,
   });
-  return result.url;
+
+  const text = await response.text();
+  let parsed: unknown = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (!response.ok) {
+    const errMsg =
+      parsed && typeof parsed === 'object' && 'error' in parsed && typeof parsed.error === 'string'
+        ? parsed.error
+        : `Image upload failed (${response.status})`;
+    throw new ApiError(errMsg, response.status);
+  }
+
+  if (!parsed || typeof parsed !== 'object' || !('url' in parsed) || typeof parsed.url !== 'string') {
+    throw new ApiError('Unexpected upload response from server.', 500);
+  }
+
+  return parsed.url;
 }

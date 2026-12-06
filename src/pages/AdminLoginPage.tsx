@@ -1,10 +1,10 @@
-import { ArrowLeft, Eye, EyeOff, Lock, Mail, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Eye, EyeOff, Lock, Mail, ShieldCheck } from 'lucide-react';
 import { FormEvent, useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { AcademyLogo } from '../components/AcademyVisuals';
 import { ThemeToggleSwitch } from '../components/ThemeToggleSwitch';
 import { useAcademy } from '../context/AcademyContext';
-import { apiRequest } from '../lib/api';
+import { ApiError, apiRequest } from '../lib/api';
 
 export function AdminLoginPage() {
   const navigate = useNavigate();
@@ -18,25 +18,27 @@ export function AdminLoginPage() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
+  const [successMessage, setSuccessMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     let active = true;
     async function init() {
-      const authed = await checkAdminAuth();
-      if (!active) return;
-      if (authed) {
-        navigate('/admin', { replace: true });
-        return;
-      }
       try {
-        const status = await apiRequest<{ setupRequired: boolean }>('/api/admin/auth/setup-status');
-        if (active) {
-          setSetupRequired(status.setupRequired);
+        const [authStatus, setupStatus] = await Promise.all([
+          checkAdminAuth(),
+          apiRequest<{ setupRequired: boolean }>('/api/admin/auth/setup-status'),
+        ]);
+        if (!active) return;
+        if (authStatus.authenticated) {
+          navigate('/admin', { replace: true });
+          return;
         }
+        setSetupRequired(Boolean(setupStatus.setupRequired));
       } catch {
         if (active) {
-          setError('Unable to reach authentication service.');
+          setSetupRequired(false);
+          setError('Unable to reach authentication service. Please refresh and try again.');
         }
       } finally {
         if (active) setChecking(false);
@@ -51,6 +53,7 @@ export function AdminLoginPage() {
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError('');
+    setSuccessMessage('');
 
     const normalizedEmail = email.trim().toLowerCase();
     if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
@@ -74,15 +77,44 @@ export function AdminLoginPage() {
 
     setSubmitting(true);
     try {
-      const endpoint = setupRequired ? '/api/admin/auth/setup' : '/api/admin/auth/login';
-      await apiRequest(endpoint, {
-        method: 'POST',
-        body: { email: normalizedEmail, password },
-      });
-      await refreshAdminData();
-      navigate('/admin', { replace: true });
+      if (setupRequired) {
+        await apiRequest<{
+          ok: boolean;
+          setupRequired: boolean;
+          email: string;
+          message?: string;
+        }>('/api/admin/auth/setup', {
+          method: 'POST',
+          body: { email: normalizedEmail, password },
+        });
+
+        setSetupRequired(false);
+        setPassword('');
+        setConfirmPassword('');
+        setShowPassword(false);
+        setEmail(normalizedEmail);
+        await checkAdminAuth().catch(() => undefined);
+        setSuccessMessage(
+          'Super Admin account created and saved permanently. Initial setup is now disabled. Please sign in below.'
+        );
+      } else {
+        await apiRequest('/api/admin/auth/login', {
+          method: 'POST',
+          body: { email: normalizedEmail, password },
+        });
+        await refreshAdminData();
+        navigate('/admin', { replace: true });
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed.');
+      if (setupRequired && err instanceof ApiError && err.status === 403) {
+        setSetupRequired(false);
+        setPassword('');
+        setConfirmPassword('');
+        setShowPassword(false);
+        setError('Super Admin account is already configured. Please sign in with your credentials.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Authentication failed.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -96,8 +128,8 @@ export function AdminLoginPage() {
 
       <div className="max-w-md w-full mx-auto space-y-6">
         <div className="text-center space-y-3">
-          <Link to="/" className="inline-flex items-center gap-2.5">
-            <AcademyLogo className="w-10 h-10" logoUrl={siteSettings.logoUrl} />
+          <Link to="/" className="inline-flex items-center gap-2.5 bg-transparent">
+            <AcademyLogo className="w-10 h-10 bg-transparent" logoUrl={siteSettings.logoUrl} />
             <span className="font-display font-bold text-2xl text-[#173B63] dark:text-slate-100">
               {siteSettings.academyName}
             </span>
@@ -128,6 +160,16 @@ export function AdminLoginPage() {
                     : 'Sign in with your Super Admin credentials to access Website Controls, courses, admissions, reviews, and official settings.'}
                 </p>
               </div>
+
+              {successMessage && (
+                <div
+                  role="status"
+                  className="rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800/70 p-3.5 text-sm text-emerald-800 dark:text-emerald-300 flex items-start gap-2.5"
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{successMessage}</span>
+                </div>
+              )}
 
               {error && (
                 <div

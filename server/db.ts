@@ -354,8 +354,6 @@ export function writeAllToDb(db: DatabaseSync, data: AcademyStoreData): void {
   db.exec('BEGIN IMMEDIATE');
   try {
     db.exec(`
-      DELETE FROM admin_sessions;
-      DELETE FROM admin_users;
       DELETE FROM courses;
       DELETE FROM success_stories;
       DELETE FROM student_projects;
@@ -366,7 +364,11 @@ export function writeAllToDb(db: DatabaseSync, data: AcademyStoreData): void {
       DELETE FROM site_config;
     `);
 
-    if (data.adminUser) {
+    const existingAdminCount = (
+      db.prepare(`SELECT COUNT(*) AS cnt FROM admin_users`).get() as { cnt: number }
+    ).cnt;
+
+    if (Number(existingAdminCount) === 0 && data.adminUser) {
       db.prepare(
         `INSERT INTO admin_users (id, email, password_hash, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?)`
@@ -379,7 +381,7 @@ export function writeAllToDb(db: DatabaseSync, data: AcademyStoreData): void {
       );
 
       const insertSession = db.prepare(
-        `INSERT INTO admin_sessions (token_hash, admin_id, created_at, expires_at)
+        `INSERT OR IGNORE INTO admin_sessions (token_hash, admin_id, created_at, expires_at)
          VALUES (?, ?, ?, ?)`
       );
       for (const session of validSessions) {
@@ -569,6 +571,11 @@ export function writeAllToDb(db: DatabaseSync, data: AcademyStoreData): void {
     insertConfig.run('siteSettings', JSON.stringify(data.siteSettings), nowIso);
     insertConfig.run('websiteControls', JSON.stringify(data.siteSettings.controls), nowIso);
     insertConfig.run('seed_completed', 'true', nowIso);
+    const adminExistsAfterWrite =
+      Number((db.prepare(`SELECT COUNT(*) AS cnt FROM admin_users`).get() as { cnt: number }).cnt) > 0;
+    if (adminExistsAfterWrite) {
+      insertConfig.run('super_admin_initialized', 'true', nowIso);
+    }
 
     db.exec('COMMIT');
   } catch (err) {
@@ -819,6 +826,12 @@ async function seedDatabaseIfEmpty(db: DatabaseSync): Promise<void> {
     ).run('seed_completed', 'true', new Date().toISOString());
   }
 
+  if (Number(adminCountRow.cnt) > 0) {
+    db.prepare(
+      `INSERT OR IGNORE INTO site_config (key, value_json, updated_at) VALUES (?, ?, ?)`
+    ).run('super_admin_initialized', 'true', new Date().toISOString());
+  }
+
   // Support optional environment bootstrap for Super Admin if none exists yet
   if (Number(adminCountRow.cnt) === 0) {
     const envEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
@@ -835,16 +848,30 @@ async function seedDatabaseIfEmpty(db: DatabaseSync): Promise<void> {
       if (initial) {
         initial.adminUser = adminRecord;
       } else {
-        db.prepare(
-          `INSERT INTO admin_users (id, email, password_hash, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?)`
-        ).run(
-          adminRecord.id,
-          adminRecord.email,
-          adminRecord.passwordHash,
-          adminRecord.createdAt,
-          adminRecord.updatedAt
-        );
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          db.prepare(
+            `INSERT INTO admin_users (id, email, password_hash, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?)`
+          ).run(
+            adminRecord.id,
+            adminRecord.email,
+            adminRecord.passwordHash,
+            adminRecord.createdAt,
+            adminRecord.updatedAt
+          );
+          db.prepare(
+            `INSERT OR REPLACE INTO site_config (key, value_json, updated_at) VALUES (?, ?, ?)`
+          ).run('super_admin_initialized', 'true', nowIso);
+          db.exec('COMMIT');
+        } catch (err) {
+          try {
+            db.exec('ROLLBACK');
+          } catch {
+            // Ignore rollback error
+          }
+          throw err;
+        }
       }
     }
   }
@@ -933,6 +960,197 @@ export async function getDatabase(): Promise<DatabaseSync> {
     });
   }
   return initPromise;
+}
+
+export interface AdminAuthSnapshot {
+  adminUser: SuperAdminAccount | null;
+  setupRequired: boolean;
+  authenticated: boolean;
+  email: string | null;
+  sessionTokenHash: string | null;
+}
+
+export function getAdminAuthSnapshotFromDb(
+  db: DatabaseSync,
+  rawSessionTokenHash?: string
+): AdminAuthSnapshot {
+  const now = Date.now();
+  const countRow = db.prepare(`SELECT COUNT(*) AS cnt FROM admin_users`).get() as { cnt: number };
+  const adminRow = db
+    .prepare(
+      `SELECT id, email, password_hash, created_at, updated_at
+       FROM admin_users
+       ORDER BY created_at ASC
+       LIMIT 1`
+    )
+    .get() as
+    | {
+        id: string;
+        email: string;
+        password_hash: string;
+        created_at: string;
+        updated_at: string;
+      }
+    | undefined;
+
+  const adminUser: SuperAdminAccount | null =
+    Number(countRow.cnt) > 0 && adminRow
+      ? {
+          id: adminRow.id,
+          email: adminRow.email,
+          passwordHash: adminRow.password_hash,
+          createdAt: adminRow.created_at,
+          updatedAt: adminRow.updated_at,
+        }
+      : null;
+
+  const setupRequired = !adminUser;
+  let authenticated = false;
+  let sessionTokenHash: string | null = null;
+
+  if (adminUser && rawSessionTokenHash) {
+    const sessionRow = db
+      .prepare(
+        `SELECT token_hash, admin_id, expires_at
+         FROM admin_sessions
+         WHERE token_hash = ? AND admin_id = ? AND expires_at > ?
+         LIMIT 1`
+      )
+      .get(rawSessionTokenHash, adminUser.id, now) as
+      | { token_hash: string; admin_id: string; expires_at: number }
+      | undefined;
+
+    if (sessionRow) {
+      authenticated = true;
+      sessionTokenHash = sessionRow.token_hash;
+    }
+  }
+
+  return {
+    adminUser,
+    setupRequired,
+    authenticated,
+    email: authenticated && adminUser ? adminUser.email : null,
+    sessionTokenHash,
+  };
+}
+
+export function createSingleSuperAdminInDb(
+  db: DatabaseSync,
+  account: SuperAdminAccount
+): { conflict: boolean; account?: SuperAdminAccount } {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const countRow = db.prepare(`SELECT COUNT(*) AS cnt FROM admin_users`).get() as { cnt: number };
+    if (Number(countRow.cnt) > 0) {
+      db.exec('ROLLBACK');
+      return { conflict: true };
+    }
+
+    db.prepare(
+      `INSERT INTO admin_users (id, email, password_hash, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(account.id, account.email, account.passwordHash, account.createdAt, account.updatedAt);
+
+    db.prepare(`DELETE FROM admin_sessions`).run();
+    db.prepare(
+      `INSERT OR REPLACE INTO site_config (key, value_json, updated_at) VALUES (?, ?, ?)`
+    ).run('super_admin_initialized', 'true', account.createdAt);
+
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Ignore rollback error
+    }
+    throw err;
+  }
+
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // Non-fatal if readers are active
+  }
+
+  return { conflict: false, account };
+}
+
+export function createAdminSessionInDb(db: DatabaseSync, session: AdminSessionRecord): void {
+  const now = Date.now();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`DELETE FROM admin_sessions WHERE expires_at <= ?`).run(now);
+    db.prepare(
+      `INSERT OR REPLACE INTO admin_sessions (token_hash, admin_id, created_at, expires_at)
+       VALUES (?, ?, ?, ?)`
+    ).run(session.tokenHash, session.adminId, session.createdAt, session.expiresAt);
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Ignore rollback error
+    }
+    throw err;
+  }
+}
+
+export function deleteAdminSessionFromDb(db: DatabaseSync, tokenHash: string): void {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`DELETE FROM admin_sessions WHERE token_hash = ?`).run(tokenHash);
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Ignore rollback error
+    }
+    throw err;
+  }
+}
+
+export function updateAdminPasswordInDb(
+  db: DatabaseSync,
+  adminId: string,
+  nextPasswordHash: string,
+  keepTokenHash?: string
+): boolean {
+  const nowIso = new Date().toISOString();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const res = db
+      .prepare(`UPDATE admin_users SET password_hash = ?, updated_at = ? WHERE id = ?`)
+      .run(nextPasswordHash, nowIso, adminId);
+    if (Number(res.changes) === 0) {
+      db.exec('ROLLBACK');
+      return false;
+    }
+    if (keepTokenHash) {
+      db.prepare(`DELETE FROM admin_sessions WHERE admin_id = ? AND token_hash != ?`).run(
+        adminId,
+        keepTokenHash
+      );
+    } else {
+      db.prepare(`DELETE FROM admin_sessions WHERE admin_id = ?`).run(adminId);
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Ignore rollback error
+    }
+    throw err;
+  }
+
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // Non-fatal if readers are active
+  }
+  return true;
 }
 
 export async function checkDatabaseHealth(): Promise<{

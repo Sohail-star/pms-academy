@@ -1,4 +1,4 @@
-import {
+import type {
   AboutContent,
   AdmissionApplication,
   Course,
@@ -9,7 +9,7 @@ import {
   StudentReview,
   SuccessStory,
   WebsiteControls,
-} from '../types/academy';
+} from '../types/academy.ts';
 
 export const INITIAL_WEBSITE_CONTROLS: WebsiteControls = {
   showWhatsappButton: true,

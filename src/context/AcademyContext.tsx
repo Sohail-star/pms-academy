@@ -28,6 +28,7 @@ interface AdminAuthState {
   checked: boolean;
   authenticated: boolean;
   email: string;
+  setupRequired: boolean;
 }
 
 interface AcademyContextValue {
@@ -45,7 +46,7 @@ interface AcademyContextValue {
   adminAuth: AdminAuthState;
   refreshPublicData: () => Promise<void>;
   refreshAdminData: () => Promise<void>;
-  checkAdminAuth: () => Promise<boolean>;
+  checkAdminAuth: () => Promise<{ authenticated: boolean; setupRequired: boolean }>;
   logoutAdmin: () => Promise<void>;
   buildWhatsAppUrl: (customMessage?: string) => string;
   submitAdmission: (
@@ -113,6 +114,7 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
     checked: false,
     authenticated: false,
     email: '',
+    setupRequired: false,
   });
 
   const mergeHomepage = (incoming?: HomepageContent): HomepageContent => ({
@@ -209,33 +211,46 @@ export function AcademyProvider({ children }: { children: React.ReactNode }) {
     setSiteSettings(mergeSettings(data.siteSettings));
     setAdmissions(data.admissions);
     setContactInquiries(data.contactInquiries);
-    setAdminAuth({ checked: true, authenticated: true, email: data.adminEmail });
+    setAdminAuth({
+      checked: true,
+      authenticated: true,
+      email: data.adminEmail,
+      setupRequired: false,
+    });
     setPublicLoaded(true);
   }, []);
 
-  const checkAdminAuth = useCallback(async (): Promise<boolean> => {
-    try {
-      const res = await apiRequest<{
-        authenticated: boolean;
-        email: string | null;
-        setupRequired: boolean;
-      }>('/api/admin/auth/status');
-      setAdminAuth({
-        checked: true,
-        authenticated: Boolean(res.authenticated),
-        email: res.email || '',
-      });
-      return Boolean(res.authenticated);
-    } catch {
-      setAdminAuth({ checked: true, authenticated: false, email: '' });
-      return false;
-    }
+  const checkAdminAuth = useCallback(async (): Promise<{
+    authenticated: boolean;
+    setupRequired: boolean;
+  }> => {
+    const res = await apiRequest<{
+      authenticated: boolean;
+      email: string | null;
+      setupRequired: boolean;
+    }>('/api/admin/auth/status');
+    const nextState: AdminAuthState = {
+      checked: true,
+      authenticated: Boolean(res.authenticated),
+      email: res.email || '',
+      setupRequired: Boolean(res.setupRequired),
+    };
+    setAdminAuth(nextState);
+    return {
+      authenticated: nextState.authenticated,
+      setupRequired: nextState.setupRequired,
+    };
   }, []);
 
   const logoutAdmin = useCallback(async () => {
     mutationEpochRef.current += 1;
     await apiRequest('/api/admin/auth/logout', { method: 'POST', body: {} });
-    setAdminAuth({ checked: true, authenticated: false, email: '' });
+    setAdminAuth({
+      checked: true,
+      authenticated: false,
+      email: '',
+      setupRequired: false,
+    });
     setAdmissions([]);
     setContactInquiries([]);
     await refreshPublicData();

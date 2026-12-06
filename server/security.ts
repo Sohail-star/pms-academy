@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { Request, Response } from 'express';
+import { checkRateLimitInPg, isPostgresConfigured, resetRateLimitInPg } from './postgres.ts';
 
 export const SESSION_COOKIE_NAME = 'pms_super_admin_session';
 export const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
@@ -82,8 +83,18 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
 function isRequestHttps(req: Request): boolean {
   if (req.secure) return true;
   const proto = req.get('x-forwarded-proto');
-  if (!proto) return false;
-  return proto.split(',')[0].trim().toLowerCase() === 'https';
+  if (proto && proto.split(',')[0].trim().toLowerCase() === 'https') {
+    return true;
+  }
+  const origin = req.get('origin');
+  if (origin && origin.toLowerCase().startsWith('https://')) {
+    return true;
+  }
+  const referer = req.get('referer');
+  if (referer && referer.toLowerCase().startsWith('https://')) {
+    return true;
+  }
+  return false;
 }
 
 export function setSessionCookie(req: Request, res: Response, rawToken: string, maxAgeMs: number): void {
@@ -129,7 +140,13 @@ export function getClientIp(req: Request): string {
   return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
-export function checkAuthRateLimit(ip: string): { allowed: boolean; retryAfterSec: number } {
+export async function checkAuthRateLimit(
+  ip: string
+): Promise<{ allowed: boolean; retryAfterSec: number }> {
+  if (isPostgresConfigured()) {
+    return checkRateLimitInPg(`auth:${ip}`, AUTH_WINDOW_MS, AUTH_MAX_ATTEMPTS);
+  }
+
   const now = Date.now();
   const cutoff = now - AUTH_WINDOW_MS;
 
@@ -156,7 +173,11 @@ export function checkAuthRateLimit(ip: string): { allowed: boolean; retryAfterSe
   return { allowed: true, retryAfterSec: 0 };
 }
 
-export function resetAuthRateLimit(ip: string): void {
+export async function resetAuthRateLimit(ip: string): Promise<void> {
+  if (isPostgresConfigured()) {
+    await resetRateLimitInPg(`auth:${ip}`);
+    return;
+  }
   authAttempts.delete(ip);
 }
 
@@ -164,13 +185,17 @@ const publicSubmissions = new Map<string, RateEntry>();
 const PUBLIC_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
 const PUBLIC_MAX_SUBMISSIONS = 15;
 
-export function checkPublicRateLimit(
+export async function checkPublicRateLimit(
   ip: string,
   bucket: 'admissions' | 'reviews' | 'contact'
-): { allowed: boolean; retryAfterSec: number } {
+): Promise<{ allowed: boolean; retryAfterSec: number }> {
+  const key = `${bucket}:${ip}`;
+  if (isPostgresConfigured()) {
+    return checkRateLimitInPg(`pub:${key}`, PUBLIC_WINDOW_MS, PUBLIC_MAX_SUBMISSIONS);
+  }
+
   const now = Date.now();
   const cutoff = now - PUBLIC_WINDOW_MS;
-  const key = `${bucket}:${ip}`;
 
   if (publicSubmissions.size > 500) {
     for (const [k, entry] of publicSubmissions.entries()) {
@@ -252,6 +277,19 @@ export function isSafeMediaUrl(value: string | undefined): boolean {
   try {
     const parsed = new URL(trimmed);
     return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function isVercelBlobUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value.trim());
+    return (
+      parsed.protocol === 'https:' &&
+      (parsed.hostname.endsWith('.public.blob.vercel-storage.com') ||
+        parsed.hostname.endsWith('.blob.vercel-storage.com'))
+    );
   } catch {
     return false;
   }

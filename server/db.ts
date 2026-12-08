@@ -4,14 +4,8 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   INITIAL_ABOUT_CONTENT,
-  INITIAL_ADMISSIONS,
-  INITIAL_COURSES,
-  INITIAL_GALLERY_ITEMS,
   INITIAL_HOMEPAGE_CONTENT,
-  INITIAL_PROJECTS,
-  INITIAL_REVIEWS,
   INITIAL_SITE_SETTINGS,
-  INITIAL_SUCCESS_STORIES,
 } from '../src/data/academyData.ts';
 import type {
   AboutContent,
@@ -30,37 +24,25 @@ import type {
   StudentReview,
   SuccessStory,
 } from '../src/types/academy.ts';
+import {
+  type AcademyStoreData,
+  type AdminAuthSnapshot,
+  type AdminSessionRecord,
+  type DeletableEntityTable,
+  type SuperAdminAccount,
+  createEmptyStoreData,
+  hydrateMissingFields,
+} from './db-defaults.ts';
 import { hashPassword, isValidEmail } from './security.ts';
 
-export interface SuperAdminAccount {
-  id: string;
-  email: string;
-  passwordHash: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface AdminSessionRecord {
-  tokenHash: string;
-  adminId: string;
-  createdAt: number;
-  expiresAt: number;
-}
-
-export interface AcademyStoreData {
-  adminUser: SuperAdminAccount | null;
-  sessions: AdminSessionRecord[];
-  courses: Course[];
-  stories: SuccessStory[];
-  projects: StudentProject[];
-  reviews: StudentReview[];
-  admissions: AdmissionApplication[];
-  gallery: GalleryItem[];
-  contactInquiries: ContactInquiry[];
-  homepageContent: HomepageContent;
-  aboutContent: AboutContent;
-  siteSettings: SiteSettings;
-}
+export type {
+  AcademyStoreData,
+  AdminAuthSnapshot,
+  AdminSessionRecord,
+  DeletableEntityTable,
+  SuperAdminAccount,
+};
+export { createEmptyStoreData, hydrateMissingFields };
 
 export const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const LEGACY_STORE_FILE_PATH = path.resolve(DATA_DIR, 'academy-store.json');
@@ -82,103 +64,6 @@ export const DATABASE_FILE_PATH = resolveDatabasePath();
 
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
-}
-
-export function createInitialStoreData(): AcademyStoreData {
-  return {
-    adminUser: null,
-    sessions: [],
-    courses: clone(INITIAL_COURSES),
-    stories: clone(INITIAL_SUCCESS_STORIES),
-    projects: clone(INITIAL_PROJECTS),
-    reviews: clone(INITIAL_REVIEWS),
-    admissions: clone(INITIAL_ADMISSIONS),
-    gallery: clone(INITIAL_GALLERY_ITEMS),
-    contactInquiries: [],
-    homepageContent: clone(INITIAL_HOMEPAGE_CONTENT),
-    aboutContent: clone(INITIAL_ABOUT_CONTENT),
-    siteSettings: clone(INITIAL_SITE_SETTINGS),
-  };
-}
-
-export function hydrateMissingFields(raw: Partial<AcademyStoreData>): AcademyStoreData {
-  const defaults = createInitialStoreData();
-  const now = Date.now();
-  const validSessions = Array.isArray(raw.sessions)
-    ? raw.sessions.filter((s) => s && typeof s.tokenHash === 'string' && s.expiresAt > now)
-    : [];
-
-  const rawHome = raw.homepageContent || ({} as Partial<HomepageContent>);
-  const rawAbout = raw.aboutContent || ({} as Partial<AboutContent>);
-  const rawSettings = raw.siteSettings || ({} as Partial<SiteSettings>);
-
-  return {
-    adminUser: raw.adminUser ?? null,
-    sessions: validSessions,
-    courses: Array.isArray(raw.courses) ? raw.courses : defaults.courses,
-    stories: Array.isArray(raw.stories) ? raw.stories : defaults.stories,
-    projects: Array.isArray(raw.projects) ? raw.projects : defaults.projects,
-    reviews: Array.isArray(raw.reviews)
-      ? raw.reviews.map((r) => ({
-          ...r,
-          status: r.status || (r.published ? 'approved' : 'pending'),
-        }))
-      : defaults.reviews,
-    admissions: Array.isArray(raw.admissions) ? raw.admissions : defaults.admissions,
-    gallery: Array.isArray(raw.gallery) ? raw.gallery : defaults.gallery,
-    contactInquiries: Array.isArray(raw.contactInquiries) ? raw.contactInquiries : [],
-    homepageContent: {
-      ...defaults.homepageContent,
-      ...rawHome,
-      promoBanner: {
-        ...defaults.homepageContent.promoBanner,
-        ...(rawHome.promoBanner || {}),
-      },
-      sections:
-        Array.isArray(rawHome.sections) && rawHome.sections.length > 0
-          ? rawHome.sections
-          : defaults.homepageContent.sections,
-    },
-    aboutContent: {
-      ...defaults.aboutContent,
-      ...rawAbout,
-      achievements:
-        Array.isArray(rawAbout.achievements) && rawAbout.achievements.length > 0
-          ? rawAbout.achievements
-          : defaults.aboutContent.achievements,
-      teamMembers: Array.isArray(rawAbout.teamMembers)
-        ? rawAbout.teamMembers
-        : defaults.aboutContent.teamMembers,
-      pillars:
-        Array.isArray(rawAbout.pillars) && rawAbout.pillars.length > 0
-          ? rawAbout.pillars
-          : defaults.aboutContent.pillars,
-      sectionVisibility: {
-        ...defaults.aboutContent.sectionVisibility,
-        ...(rawAbout.sectionVisibility || {}),
-      },
-    },
-    siteSettings: {
-      ...defaults.siteSettings,
-      ...rawSettings,
-      courseCategories:
-        Array.isArray(rawSettings.courseCategories) && rawSettings.courseCategories.length > 0
-          ? rawSettings.courseCategories
-          : defaults.siteSettings.courseCategories,
-      navLinks:
-        Array.isArray(rawSettings.navLinks) && rawSettings.navLinks.length > 0
-          ? rawSettings.navLinks
-          : defaults.siteSettings.navLinks,
-      footerQuickLinks:
-        Array.isArray(rawSettings.footerQuickLinks) && rawSettings.footerQuickLinks.length > 0
-          ? rawSettings.footerQuickLinks
-          : defaults.siteSettings.footerQuickLinks,
-      controls: {
-        ...defaults.siteSettings.controls,
-        ...(rawSettings.controls || {}),
-      },
-    },
-  };
 }
 
 let dbInstance: DatabaseSync | null = null;
@@ -361,7 +246,6 @@ export function writeAllToDb(db: DatabaseSync, data: AcademyStoreData): void {
       DELETE FROM admissions;
       DELETE FROM gallery_items;
       DELETE FROM contact_inquiries;
-      DELETE FROM site_config;
     `);
 
     const existingAdminCount = (
@@ -564,13 +448,16 @@ export function writeAllToDb(db: DatabaseSync, data: AcademyStoreData): void {
     });
 
     const insertConfig = db.prepare(
-      `INSERT INTO site_config (key, value_json, updated_at) VALUES (?, ?, ?)`
+      `INSERT INTO site_config (key, value_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
     );
     insertConfig.run('homepageContent', JSON.stringify(data.homepageContent), nowIso);
     insertConfig.run('aboutContent', JSON.stringify(data.aboutContent), nowIso);
     insertConfig.run('siteSettings', JSON.stringify(data.siteSettings), nowIso);
     insertConfig.run('websiteControls', JSON.stringify(data.siteSettings.controls), nowIso);
     insertConfig.run('seed_completed', 'true', nowIso);
+    insertConfig.run('demo_seed_disabled', 'true', nowIso);
     const adminExistsAfterWrite =
       Number((db.prepare(`SELECT COUNT(*) AS cnt FROM admin_users`).get() as { cnt: number }).cnt) > 0;
     if (adminExistsAfterWrite) {
@@ -788,56 +675,52 @@ export function readAllFromDb(db: DatabaseSync): AcademyStoreData {
   });
 }
 
-async function seedDatabaseIfEmpty(db: DatabaseSync): Promise<void> {
+async function initializeSqliteDatabase(db: DatabaseSync): Promise<void> {
+  const nowIso = new Date().toISOString();
   const seedFlag = db
     .prepare(`SELECT value_json FROM site_config WHERE key = 'seed_completed'`)
     .get() as { value_json: string } | undefined;
   const row = db.prepare(`SELECT COUNT(*) AS cnt FROM site_config`).get() as { cnt: number };
   const adminCountRow = db.prepare(`SELECT COUNT(*) AS cnt FROM admin_users`).get() as { cnt: number };
   const coursesCountRow = db.prepare(`SELECT COUNT(*) AS cnt FROM courses`).get() as { cnt: number };
-  const projectsCountRow = db
-    .prepare(`SELECT COUNT(*) AS cnt FROM student_projects`)
-    .get() as { cnt: number };
-  const storiesCountRow = db
-    .prepare(`SELECT COUNT(*) AS cnt FROM success_stories`)
-    .get() as { cnt: number };
 
+  const adminCount = Number(adminCountRow.cnt);
   const alreadyInitialized =
     Boolean(seedFlag) ||
     Number(row.cnt) > 0 ||
-    Number(adminCountRow.cnt) > 0 ||
-    Number(coursesCountRow.cnt) > 0 ||
-    Number(projectsCountRow.cnt) > 0 ||
-    Number(storiesCountRow.cnt) > 0;
+    adminCount > 0 ||
+    Number(coursesCountRow.cnt) > 0;
 
-  let initial: AcademyStoreData | null = null;
-
-  if (!alreadyInitialized) {
-    if (fs.existsSync(LEGACY_STORE_FILE_PATH)) {
-      const content = await fsPromises.readFile(LEGACY_STORE_FILE_PATH, 'utf8');
-      const parsed = JSON.parse(content) as Partial<AcademyStoreData>;
-      initial = hydrateMissingFields(parsed);
-    } else {
-      initial = createInitialStoreData();
-    }
-  } else if (!seedFlag) {
-    db.prepare(
+  if (!alreadyInitialized && fs.existsSync(LEGACY_STORE_FILE_PATH)) {
+    const content = await fsPromises.readFile(LEGACY_STORE_FILE_PATH, 'utf8');
+    const parsed = JSON.parse(content) as Partial<AcademyStoreData>;
+    writeAllToDb(db, hydrateMissingFields(parsed));
+  } else {
+    const defaults = createEmptyStoreData();
+    const insertConfigIfMissing = db.prepare(
       `INSERT OR IGNORE INTO site_config (key, value_json, updated_at) VALUES (?, ?, ?)`
-    ).run('seed_completed', 'true', new Date().toISOString());
+    );
+    insertConfigIfMissing.run('homepageContent', JSON.stringify(defaults.homepageContent), nowIso);
+    insertConfigIfMissing.run('aboutContent', JSON.stringify(defaults.aboutContent), nowIso);
+    insertConfigIfMissing.run('siteSettings', JSON.stringify(defaults.siteSettings), nowIso);
+    insertConfigIfMissing.run('websiteControls', JSON.stringify(defaults.siteSettings.controls), nowIso);
+    insertConfigIfMissing.run('seed_completed', 'true', nowIso);
+    insertConfigIfMissing.run('demo_seed_disabled', 'true', nowIso);
   }
 
-  if (Number(adminCountRow.cnt) > 0) {
+  const currentAdminCount = Number(
+    (db.prepare(`SELECT COUNT(*) AS cnt FROM admin_users`).get() as { cnt: number }).cnt
+  );
+
+  if (currentAdminCount > 0) {
     db.prepare(
       `INSERT OR IGNORE INTO site_config (key, value_json, updated_at) VALUES (?, ?, ?)`
-    ).run('super_admin_initialized', 'true', new Date().toISOString());
-  }
-
-  // Support optional environment bootstrap for Super Admin if none exists yet
-  if (Number(adminCountRow.cnt) === 0) {
+    ).run('super_admin_initialized', 'true', nowIso);
+  } else {
+    // Support optional host-configured environment bootstrap for Super Admin if none exists yet
     const envEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
     const envPass = process.env.ADMIN_INITIAL_PASSWORD;
     if (envEmail && envPass && isValidEmail(envEmail) && envPass.length >= 8) {
-      const nowIso = new Date().toISOString();
       const adminRecord: SuperAdminAccount = {
         id: 'super-admin-1',
         email: envEmail,
@@ -845,50 +728,33 @@ async function seedDatabaseIfEmpty(db: DatabaseSync): Promise<void> {
         createdAt: nowIso,
         updatedAt: nowIso,
       };
-      if (initial) {
-        initial.adminUser = adminRecord;
-      } else {
-        db.exec('BEGIN IMMEDIATE');
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare(
+          `INSERT INTO admin_users (id, email, password_hash, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?)`
+        ).run(
+          adminRecord.id,
+          adminRecord.email,
+          adminRecord.passwordHash,
+          adminRecord.createdAt,
+          adminRecord.updatedAt
+        );
+        db.prepare(
+          `INSERT OR REPLACE INTO site_config (key, value_json, updated_at) VALUES (?, ?, ?)`
+        ).run('super_admin_initialized', 'true', nowIso);
+        db.exec('COMMIT');
+      } catch (err) {
         try {
-          db.prepare(
-            `INSERT INTO admin_users (id, email, password_hash, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?)`
-          ).run(
-            adminRecord.id,
-            adminRecord.email,
-            adminRecord.passwordHash,
-            adminRecord.createdAt,
-            adminRecord.updatedAt
-          );
-          db.prepare(
-            `INSERT OR REPLACE INTO site_config (key, value_json, updated_at) VALUES (?, ?, ?)`
-          ).run('super_admin_initialized', 'true', nowIso);
-          db.exec('COMMIT');
-        } catch (err) {
-          try {
-            db.exec('ROLLBACK');
-          } catch {
-            // Ignore rollback error
-          }
-          throw err;
+          db.exec('ROLLBACK');
+        } catch {
+          // Ignore rollback error
         }
+        throw err;
       }
     }
   }
-
-  if (initial) {
-    writeAllToDb(db, initial);
-  }
 }
-
-export type DeletableEntityTable =
-  | 'courses'
-  | 'success_stories'
-  | 'student_projects'
-  | 'student_reviews'
-  | 'admissions'
-  | 'gallery_items'
-  | 'contact_inquiries';
 
 const ALLOWED_DELETE_TABLES: ReadonlySet<DeletableEntityTable> = new Set([
   'courses',
@@ -951,7 +817,7 @@ export async function getDatabase(): Promise<DatabaseSync> {
 
       const db = new DatabaseSync(DATABASE_FILE_PATH);
       createSchema(db);
-      await seedDatabaseIfEmpty(db);
+      await initializeSqliteDatabase(db);
       dbInstance = db;
       return db;
     })().catch((err) => {
@@ -960,14 +826,6 @@ export async function getDatabase(): Promise<DatabaseSync> {
     });
   }
   return initPromise;
-}
-
-export interface AdminAuthSnapshot {
-  adminUser: SuperAdminAccount | null;
-  setupRequired: boolean;
-  authenticated: boolean;
-  email: string | null;
-  sessionTokenHash: string | null;
 }
 
 export function getAdminAuthSnapshotFromDb(

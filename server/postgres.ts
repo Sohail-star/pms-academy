@@ -22,7 +22,7 @@ import {
   type AdminSessionRecord,
   type DeletableEntityTable,
   type SuperAdminAccount,
-  createInitialStoreData,
+  createEmptyStoreData,
   hydrateMissingFields,
 } from './db-defaults.ts';
 import { hashPassword, isValidEmail } from './security.ts';
@@ -239,7 +239,6 @@ export async function writeAllToPg(sql: NeonSqlClient, data: AcademyStoreData): 
       txn.query(`DELETE FROM admissions`),
       txn.query(`DELETE FROM gallery_items`),
       txn.query(`DELETE FROM contact_inquiries`),
-      txn.query(`DELETE FROM site_config`),
     ];
 
     if (data.adminUser) {
@@ -464,15 +463,17 @@ export async function writeAllToPg(sql: NeonSqlClient, data: AcademyStoreData): 
       ['siteSettings', JSON.stringify(data.siteSettings)],
       ['websiteControls', JSON.stringify(data.siteSettings.controls)],
       ['seed_completed', 'true'],
+      ['demo_seed_disabled', 'true'],
     ];
 
     for (const [key, val] of configEntries) {
       queries.push(
-        txn.query(`INSERT INTO site_config (key, value_json, updated_at) VALUES ($1, $2, $3)`, [
-          key,
-          val,
-          nowIso,
-        ])
+        txn.query(
+          `INSERT INTO site_config (key, value_json, updated_at)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at`,
+          [key, val, nowIso]
+        )
       );
     }
 
@@ -657,7 +658,7 @@ export async function readAllFromPg(sql: NeonSqlClient): Promise<AcademyStoreDat
   const configMap = new Map(
     (configRes.rows as Array<{ key: string; value_json: string }>).map((r) => [r.key, r.value_json])
   );
-  const defaults = createInitialStoreData();
+  const defaults = createEmptyStoreData();
 
   const homepageRaw = configMap.get('homepageContent');
   const aboutRaw = configMap.get('aboutContent');
@@ -685,52 +686,63 @@ export async function readAllFromPg(sql: NeonSqlClient): Promise<AcademyStoreDat
   });
 }
 
-async function seedPgIfEmpty(sql: NeonSqlClient): Promise<void> {
-  const [seedRes, configCountRes, adminCountRes, coursesCountRes, projectsCountRes, storiesCountRes] =
-    await Promise.all([
-      sql.query(`SELECT value_json FROM site_config WHERE key = 'seed_completed'`),
-      sql.query(`SELECT COUNT(*) AS cnt FROM site_config`),
-      sql.query(`SELECT COUNT(*) AS cnt FROM admin_users`),
-      sql.query(`SELECT COUNT(*) AS cnt FROM courses`),
-      sql.query(`SELECT COUNT(*) AS cnt FROM student_projects`),
-      sql.query(`SELECT COUNT(*) AS cnt FROM success_stories`),
-    ]);
+async function initializePgDatabase(sql: NeonSqlClient): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const [adminCountRes, configRes] = await Promise.all([
+    sql.query(`SELECT COUNT(*) AS cnt FROM admin_users`),
+    sql.query(
+      `SELECT key FROM site_config
+       WHERE key = ANY($1)`,
+      [['seed_completed', 'demo_seed_disabled', 'super_admin_initialized', 'homepageContent', 'aboutContent', 'siteSettings', 'websiteControls']]
+    ),
+  ]);
 
-  const hasSeedFlag = seedRes.rows.length > 0;
   const adminCount = Number((adminCountRes.rows[0] as { cnt?: string } | undefined)?.cnt ?? 0);
-  const alreadyInitialized =
-    hasSeedFlag ||
-    Number((configCountRes.rows[0] as { cnt?: string } | undefined)?.cnt ?? 0) > 0 ||
-    adminCount > 0 ||
-    Number((coursesCountRes.rows[0] as { cnt?: string } | undefined)?.cnt ?? 0) > 0 ||
-    Number((projectsCountRes.rows[0] as { cnt?: string } | undefined)?.cnt ?? 0) > 0 ||
-    Number((storiesCountRes.rows[0] as { cnt?: string } | undefined)?.cnt ?? 0) > 0;
+  const existingKeys = new Set((configRes.rows as Array<{ key: string }>).map((r) => r.key));
+  const defaults = createEmptyStoreData();
 
-  let initial: AcademyStoreData | null = null;
+  const missingConfigEntries: Array<[string, string]> = [];
+  if (!existingKeys.has('homepageContent')) {
+    missingConfigEntries.push(['homepageContent', JSON.stringify(defaults.homepageContent)]);
+  }
+  if (!existingKeys.has('aboutContent')) {
+    missingConfigEntries.push(['aboutContent', JSON.stringify(defaults.aboutContent)]);
+  }
+  if (!existingKeys.has('siteSettings')) {
+    missingConfigEntries.push(['siteSettings', JSON.stringify(defaults.siteSettings)]);
+  }
+  if (!existingKeys.has('websiteControls')) {
+    missingConfigEntries.push(['websiteControls', JSON.stringify(defaults.siteSettings.controls)]);
+  }
+  if (!existingKeys.has('seed_completed')) {
+    missingConfigEntries.push(['seed_completed', 'true']);
+  }
+  if (!existingKeys.has('demo_seed_disabled')) {
+    missingConfigEntries.push(['demo_seed_disabled', 'true']);
+  }
+  if (adminCount > 0 && !existingKeys.has('super_admin_initialized')) {
+    missingConfigEntries.push(['super_admin_initialized', 'true']);
+  }
 
-  if (!alreadyInitialized) {
-    initial = createInitialStoreData();
-  } else if (!hasSeedFlag) {
-    await sql.query(
-      `INSERT INTO site_config (key, value_json, updated_at)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (key) DO NOTHING`,
-      ['seed_completed', 'true', new Date().toISOString()]
+  if (missingConfigEntries.length > 0) {
+    await sql.transaction((txn) =>
+      missingConfigEntries.map(([key, val]) =>
+        txn.query(
+          `INSERT INTO site_config (key, value_json, updated_at)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (key) DO NOTHING`,
+          [key, val, nowIso]
+        )
+      )
     );
   }
 
-  if (adminCount > 0) {
-    await sql.query(
-      `INSERT INTO site_config (key, value_json, updated_at)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (key) DO NOTHING`,
-      ['super_admin_initialized', 'true', new Date().toISOString()]
-    );
-  } else {
+  // Optional host-configured Super Admin bootstrap when no admin account exists yet.
+  // Never seeds demo content, sample admissions, or hardcoded admin accounts.
+  if (adminCount === 0) {
     const envEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
     const envPass = process.env.ADMIN_INITIAL_PASSWORD;
     if (envEmail && envPass && isValidEmail(envEmail) && envPass.length >= 8) {
-      const nowIso = new Date().toISOString();
       const adminRecord: SuperAdminAccount = {
         id: 'super-admin-1',
         email: envEmail,
@@ -738,16 +750,8 @@ async function seedPgIfEmpty(sql: NeonSqlClient): Promise<void> {
         createdAt: nowIso,
         updatedAt: nowIso,
       };
-      if (initial) {
-        initial.adminUser = adminRecord;
-      } else {
-        await createSingleSuperAdminInPg(sql, adminRecord);
-      }
+      await createSingleSuperAdminInPg(sql, adminRecord);
     }
-  }
-
-  if (initial) {
-    await writeAllToPg(sql, initial);
   }
 }
 
@@ -771,7 +775,7 @@ export async function getPostgresPool(): Promise<NeonSqlClient> {
     initPromise = (async () => {
       const sql = neon(connectionString, { fullResults: true });
       await createPgSchema(sql);
-      await seedPgIfEmpty(sql);
+      await initializePgDatabase(sql);
       sqlClient = sql;
       return sql;
     })().catch((err) => {

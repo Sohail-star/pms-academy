@@ -1,13 +1,7 @@
 import {
   INITIAL_ABOUT_CONTENT,
-  INITIAL_ADMISSIONS,
-  INITIAL_COURSES,
-  INITIAL_GALLERY_ITEMS,
   INITIAL_HOMEPAGE_CONTENT,
-  INITIAL_PROJECTS,
-  INITIAL_REVIEWS,
   INITIAL_SITE_SETTINGS,
-  INITIAL_SUCCESS_STORIES,
 } from '../src/data/academyData.ts';
 import type {
   AboutContent,
@@ -73,16 +67,16 @@ function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
-export function createInitialStoreData(): AcademyStoreData {
+export function createEmptyStoreData(): AcademyStoreData {
   return {
     adminUser: null,
     sessions: [],
-    courses: clone(INITIAL_COURSES),
-    stories: clone(INITIAL_SUCCESS_STORIES),
-    projects: clone(INITIAL_PROJECTS),
-    reviews: clone(INITIAL_REVIEWS),
-    admissions: clone(INITIAL_ADMISSIONS),
-    gallery: clone(INITIAL_GALLERY_ITEMS),
+    courses: [],
+    stories: [],
+    projects: [],
+    reviews: [],
+    admissions: [],
+    gallery: [],
     contactInquiries: [],
     homepageContent: clone(INITIAL_HOMEPAGE_CONTENT),
     aboutContent: clone(INITIAL_ABOUT_CONTENT),
@@ -91,7 +85,7 @@ export function createInitialStoreData(): AcademyStoreData {
 }
 
 export function hydrateMissingFields(raw: Partial<AcademyStoreData>): AcademyStoreData {
-  const defaults = createInitialStoreData();
+  const defaults = createEmptyStoreData();
   const now = Date.now();
   const validSessions = Array.isArray(raw.sessions)
     ? raw.sessions.filter((s) => s && typeof s.tokenHash === 'string' && s.expiresAt > now)
@@ -104,17 +98,17 @@ export function hydrateMissingFields(raw: Partial<AcademyStoreData>): AcademySto
   return {
     adminUser: raw.adminUser ?? null,
     sessions: validSessions,
-    courses: Array.isArray(raw.courses) ? raw.courses : defaults.courses,
-    stories: Array.isArray(raw.stories) ? raw.stories : defaults.stories,
-    projects: Array.isArray(raw.projects) ? raw.projects : defaults.projects,
+    courses: Array.isArray(raw.courses) ? raw.courses : [],
+    stories: Array.isArray(raw.stories) ? raw.stories : [],
+    projects: Array.isArray(raw.projects) ? raw.projects : [],
     reviews: Array.isArray(raw.reviews)
       ? raw.reviews.map((r) => ({
           ...r,
           status: r.status || (r.published ? 'approved' : 'pending'),
         }))
-      : defaults.reviews,
-    admissions: Array.isArray(raw.admissions) ? raw.admissions : defaults.admissions,
-    gallery: Array.isArray(raw.gallery) ? raw.gallery : defaults.gallery,
+      : [],
+    admissions: Array.isArray(raw.admissions) ? raw.admissions : [],
+    gallery: Array.isArray(raw.gallery) ? raw.gallery : [],
     contactInquiries: Array.isArray(raw.contactInquiries) ? raw.contactInquiries : [],
     homepageContent: {
       ...defaults.homepageContent,

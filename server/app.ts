@@ -193,6 +193,24 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     next();
   });
 
+  app.use((req, _res, next) => {
+    const reqWithBodyFlag = req as Request & { _body?: boolean };
+    if (req.body !== undefined && !reqWithBodyFlag._body) {
+      if (typeof req.body === 'string') {
+        const ct = (req.headers['content-type'] || '').toLowerCase();
+        if (ct.includes('application/json')) {
+          try {
+            req.body = req.body.trim() ? JSON.parse(req.body) : {};
+          } catch {
+            // Leave raw string so route validation rejects malformed JSON with 400
+          }
+        }
+      }
+      reqWithBodyFlag._body = true;
+    }
+    next();
+  });
+
   // Upload endpoint accepts either raw binary image streams (staying well under Vercel's 4.5MB limit)
   // or JSON base64 payloads for local/API compatibility.
   app.use(

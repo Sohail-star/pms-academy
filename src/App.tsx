@@ -31,11 +31,11 @@ function AppShell() {
   const isAdminRoute = pathname.startsWith('/admin');
 
   return (
-    <div className="min-h-screen flex flex-col bg-white text-[#173B63] dark:bg-[#0B1320] dark:text-slate-100 transition-colors duration-200">
+    <div className="min-h-screen flex flex-col overflow-x-clip bg-white text-[#173B63] dark:bg-[#0B1320] dark:text-slate-100 transition-colors duration-200">
       <SiteMetaSync />
       <ScrollToTop />
       {!isAdminRoute && <Navbar />}
-      <main className="flex-1">
+      <main className="flex-1 min-w-0">
         <Routes>
           <Route path="/" element={<HomePage />} />
           <Route path="/courses" element={<CoursesPage />} />

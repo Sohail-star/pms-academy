@@ -492,14 +492,14 @@ export function HeroDeviceShowcase({
       {/* Main Academy Visual Frame */}
       <div className="relative rounded-3xl bg-gradient-to-br from-white via-[#F5F9FD] to-[#EAF5FF] dark:from-[#132035] dark:via-[#111C2E] dark:to-[#0E1829] border border-[#CFE3F8] dark:border-[#243652] p-5 sm:p-7 shadow-[0_20px_50px_-15px_rgba(23,59,99,0.12)] dark:shadow-[0_20px_50px_-15px_rgba(0,0,0,0.45)]">
         {/* Top visual header inside showcase */}
-        <div className="flex items-center justify-between mb-4">
-          <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+          <div className="flex items-center gap-2.5 min-w-0">
             <AcademyLogo className="w-7 h-7" logoUrl={logoUrl} />
-            <span className="font-display font-bold text-sm text-[#173B63] dark:text-white">
+            <span className="font-display font-bold text-sm text-[#173B63] dark:text-white truncate">
               {academyName} Portal Preview
             </span>
           </div>
-          <span className="text-xs font-medium text-[#1677D2] dark:text-[#69B7F7]">Interactive Curriculum</span>
+          <span className="text-xs font-medium text-[#1677D2] dark:text-[#69B7F7] whitespace-nowrap">Interactive Curriculum</span>
         </div>
 
         {/* Laptop Mockup */}
@@ -507,16 +507,16 @@ export function HeroDeviceShowcase({
           <div className="rounded-t-2xl bg-[#173B63] dark:bg-[#0A111D] p-2.5 sm:p-3 border border-[#173B63] dark:border-[#243652]">
             <div className="rounded-xl bg-white dark:bg-[#111C2E] overflow-hidden border border-[#244E7D]/30 dark:border-[#243652]">
               {/* Mini browser bar */}
-              <div className="flex items-center justify-between px-3.5 py-2 bg-[#F5F9FD] dark:bg-[#0E1829] border-b border-[#DCEBFA] dark:border-[#243652]">
-                <div className="flex items-center gap-1.5">
+              <div className="flex items-center justify-between gap-2 px-3 sm:px-3.5 py-2 bg-[#F5F9FD] dark:bg-[#0E1829] border-b border-[#DCEBFA] dark:border-[#243652]">
+                <div className="flex items-center gap-1.5 shrink-0">
                   <span className="w-2 h-2 rounded-full bg-[#69B7F7]" />
                   <span className="w-2 h-2 rounded-full bg-[#CFE3F8] dark:bg-[#2B4163]" />
                   <span className="w-2 h-2 rounded-full bg-[#CFE3F8] dark:bg-[#2B4163]" />
                 </div>
-                <span className="text-[11px] font-mono text-[#173B63]/70 dark:text-slate-300">
+                <span className="text-[11px] font-mono text-[#173B63]/70 dark:text-slate-300 truncate min-w-0">
                   pmsacademy.edu / student-workspace
                 </span>
-                <span className="text-[10px] font-semibold text-[#1677D2] dark:text-[#69B7F7]">2026</span>
+                <span className="text-[10px] font-semibold text-[#1677D2] dark:text-[#69B7F7] shrink-0 tabular-nums">2026</span>
               </div>
 
               {/* Laptop screen content */}
@@ -568,7 +568,7 @@ export function HeroDeviceShowcase({
 
                   {/* Illustrated Students + Graduation Cap Stack */}
                   <div className="col-span-12 sm:col-span-5 flex justify-center">
-                    <div className="w-full max-w-[180px] rounded-2xl bg-[#EAF5FF] border border-[#CFE3F8] p-3.5 flex flex-col items-center">
+                    <div className="w-full max-w-[180px] rounded-2xl bg-[#EAF5FF] dark:bg-[#17263D] border border-[#CFE3F8] dark:border-[#2B4163] p-3.5 flex flex-col items-center">
                       <svg
                         viewBox="0 0 160 120"
                         className="w-full h-auto"
@@ -592,9 +592,9 @@ export function HeroDeviceShowcase({
                         <circle cx="127" cy="61" r="8" fill="#69B7F7" />
                         <path d="M114 88C114 80 120 75 127 75C134 75 140 80 140 88" fill="#173B63" />
                       </svg>
-                      <div className="mt-2 w-full flex items-center justify-between text-[10px] font-medium text-[#173B63]/80">
+                      <div className="mt-2 w-full flex items-center justify-between text-[10px] font-medium text-[#173B63]/80 dark:text-slate-200">
                         <span>Practical Labs</span>
-                        <span className="font-mono text-[#1677D2] tabular-nums">100% Project</span>
+                        <span className="font-mono text-[#1677D2] dark:text-[#69B7F7] tabular-nums">100% Project</span>
                       </div>
                     </div>
                   </div>

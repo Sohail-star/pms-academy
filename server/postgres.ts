@@ -1,4 +1,4 @@
-import { Pool } from '@neondatabase/serverless';
+import { neon, type NeonQueryFunction } from '@neondatabase/serverless';
 import type {
   AboutContent,
   AdmissionApplication,
@@ -24,8 +24,10 @@ import {
   type SuperAdminAccount,
   createInitialStoreData,
   hydrateMissingFields,
-} from './db.ts';
+} from './db-defaults.ts';
 import { hashPassword, isValidEmail } from './security.ts';
+
+export type NeonSqlClient = NeonQueryFunction<false, true>;
 
 const ALLOWED_DELETE_TABLES: ReadonlySet<DeletableEntityTable> = new Set([
   'courses',
@@ -37,8 +39,9 @@ const ALLOWED_DELETE_TABLES: ReadonlySet<DeletableEntityTable> = new Set([
   'contact_inquiries',
 ]);
 
-let poolInstance: Pool | null = null;
-let initPromise: Promise<Pool> | null = null;
+let sqlClient: NeonSqlClient | null = null;
+let initPromise: Promise<NeonSqlClient> | null = null;
+let cachedConnectionString: string | null = null;
 
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
@@ -56,207 +59,216 @@ function parseJsonSafe<T>(raw: unknown, fallback: T): T {
   }
 }
 
+export function getPostgresConnectionString(): string | undefined {
+  const candidates = [
+    process.env.DATABASE_URL,
+    process.env.POSTGRES_URL,
+    process.env.NEON_DATABASE_URL,
+    process.env.POSTGRES_PRISMA_URL,
+    process.env.DATABASE_URL_UNPOOLED,
+    process.env.POSTGRES_URL_NON_POOLING,
+  ];
+  for (const candidate of candidates) {
+    const trimmed = candidate?.trim();
+    if (trimmed) return trimmed;
+  }
+  return undefined;
+}
+
 export function isPostgresConfigured(): boolean {
-  return Boolean(process.env.DATABASE_URL?.trim());
+  return Boolean(getPostgresConnectionString());
 }
 
-async function createPgSchema(pool: Pool): Promise<void> {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS admin_users (
-      id TEXT PRIMARY KEY,
-      email TEXT NOT NULL UNIQUE,
-      password_hash TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
+const SCHEMA_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS admin_users (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS admin_sessions (
+    token_hash TEXT PRIMARY KEY,
+    admin_id TEXT NOT NULL REFERENCES admin_users(id) ON DELETE CASCADE,
+    created_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires_at ON admin_sessions(expires_at)`,
+  `CREATE TABLE IF NOT EXISTS courses (
+    id TEXT PRIMARY KEY,
+    sort_order INTEGER NOT NULL,
+    slug TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    category TEXT NOT NULL,
+    short_description TEXT NOT NULL,
+    full_description TEXT NOT NULL,
+    duration TEXT NOT NULL,
+    fee TEXT NOT NULL,
+    level TEXT NOT NULL,
+    schedule TEXT NOT NULL,
+    format TEXT NOT NULL,
+    visual_theme TEXT NOT NULL,
+    image_url TEXT,
+    featured BOOLEAN NOT NULL DEFAULT FALSE,
+    outcomes_json TEXT NOT NULL,
+    curriculum_json TEXT NOT NULL,
+    published BOOLEAN NOT NULL DEFAULT TRUE
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_courses_published ON courses(published, sort_order)`,
+  `CREATE TABLE IF NOT EXISTS success_stories (
+    id TEXT PRIMARY KEY,
+    sort_order INTEGER NOT NULL,
+    student_name TEXT NOT NULL,
+    initials TEXT NOT NULL,
+    avatar_tone TEXT NOT NULL,
+    photo_url TEXT,
+    featured BOOLEAN NOT NULL DEFAULT FALSE,
+    course_completed TEXT NOT NULL,
+    cohort TEXT NOT NULL,
+    achievement TEXT NOT NULL,
+    "current_role" TEXT NOT NULL,
+    short_testimonial TEXT NOT NULL,
+    full_story TEXT NOT NULL,
+    before_text TEXT NOT NULL,
+    outcome_text TEXT NOT NULL,
+    published BOOLEAN NOT NULL DEFAULT TRUE
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_stories_published ON success_stories(published, sort_order)`,
+  `CREATE TABLE IF NOT EXISTS student_projects (
+    id TEXT PRIMARY KEY,
+    sort_order INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    student_author TEXT NOT NULL,
+    category TEXT NOT NULL,
+    description TEXT NOT NULL,
+    technologies_json TEXT NOT NULL,
+    live_url TEXT NOT NULL,
+    github_url TEXT,
+    screenshot_url TEXT,
+    visual_scheme TEXT NOT NULL,
+    highlights_json TEXT NOT NULL,
+    featured BOOLEAN NOT NULL DEFAULT FALSE,
+    published BOOLEAN NOT NULL DEFAULT TRUE
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_projects_published ON student_projects(published, sort_order)`,
+  `CREATE TABLE IF NOT EXISTS student_reviews (
+    id TEXT PRIMARY KEY,
+    sort_order INTEGER NOT NULL,
+    student_name TEXT NOT NULL,
+    initials TEXT NOT NULL,
+    course_name TEXT,
+    rating INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5),
+    review_text TEXT NOT NULL,
+    review_date TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'rejected')),
+    featured BOOLEAN NOT NULL DEFAULT FALSE,
+    published BOOLEAN NOT NULL DEFAULT FALSE
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_reviews_status ON student_reviews(status, published, sort_order)`,
+  `CREATE TABLE IF NOT EXISTS admissions (
+    id TEXT PRIMARY KEY,
+    sort_order INTEGER NOT NULL,
+    reference_code TEXT NOT NULL UNIQUE,
+    full_name TEXT NOT NULL,
+    father_name TEXT NOT NULL,
+    whatsapp_number TEXT NOT NULL,
+    email TEXT NOT NULL,
+    city TEXT NOT NULL,
+    course_id TEXT NOT NULL,
+    course_title TEXT NOT NULL,
+    education_qualification TEXT NOT NULL,
+    preferred_timing TEXT NOT NULL,
+    study_mode TEXT NOT NULL CHECK(study_mode IN ('Online', 'Physical')),
+    additional_message TEXT NOT NULL,
+    submitted_at TEXT NOT NULL,
+    status TEXT NOT NULL,
+    admin_notes TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_admissions_status ON admissions(status, sort_order)`,
+  `CREATE TABLE IF NOT EXISTS gallery_items (
+    id TEXT PRIMARY KEY,
+    sort_order INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    category TEXT NOT NULL,
+    caption TEXT NOT NULL,
+    image_url TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    published BOOLEAN NOT NULL DEFAULT TRUE
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_gallery_published ON gallery_items(published, sort_order)`,
+  `CREATE TABLE IF NOT EXISTS contact_inquiries (
+    id TEXT PRIMARY KEY,
+    sort_order INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    message TEXT NOT NULL,
+    submitted_at TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('New', 'Reviewed')),
+    admin_reply TEXT,
+    replied_at TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_inquiries_status ON contact_inquiries(status, sort_order)`,
+  `CREATE TABLE IF NOT EXISTS site_config (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS rate_limits (
+    key TEXT PRIMARY KEY,
+    timestamps_json TEXT NOT NULL,
+    updated_at BIGINT NOT NULL
+  )`,
+];
 
-    CREATE TABLE IF NOT EXISTS admin_sessions (
-      token_hash TEXT PRIMARY KEY,
-      admin_id TEXT NOT NULL REFERENCES admin_users(id) ON DELETE CASCADE,
-      created_at BIGINT NOT NULL,
-      expires_at BIGINT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires_at ON admin_sessions(expires_at);
-
-    CREATE TABLE IF NOT EXISTS courses (
-      id TEXT PRIMARY KEY,
-      sort_order INTEGER NOT NULL,
-      slug TEXT NOT NULL UNIQUE,
-      title TEXT NOT NULL,
-      category TEXT NOT NULL,
-      short_description TEXT NOT NULL,
-      full_description TEXT NOT NULL,
-      duration TEXT NOT NULL,
-      fee TEXT NOT NULL,
-      level TEXT NOT NULL,
-      schedule TEXT NOT NULL,
-      format TEXT NOT NULL,
-      visual_theme TEXT NOT NULL,
-      image_url TEXT,
-      featured BOOLEAN NOT NULL DEFAULT FALSE,
-      outcomes_json TEXT NOT NULL,
-      curriculum_json TEXT NOT NULL,
-      published BOOLEAN NOT NULL DEFAULT TRUE
-    );
-    CREATE INDEX IF NOT EXISTS idx_courses_published ON courses(published, sort_order);
-
-    CREATE TABLE IF NOT EXISTS success_stories (
-      id TEXT PRIMARY KEY,
-      sort_order INTEGER NOT NULL,
-      student_name TEXT NOT NULL,
-      initials TEXT NOT NULL,
-      avatar_tone TEXT NOT NULL,
-      photo_url TEXT,
-      featured BOOLEAN NOT NULL DEFAULT FALSE,
-      course_completed TEXT NOT NULL,
-      cohort TEXT NOT NULL,
-      achievement TEXT NOT NULL,
-      "current_role" TEXT NOT NULL,
-      short_testimonial TEXT NOT NULL,
-      full_story TEXT NOT NULL,
-      before_text TEXT NOT NULL,
-      outcome_text TEXT NOT NULL,
-      published BOOLEAN NOT NULL DEFAULT TRUE
-    );
-    CREATE INDEX IF NOT EXISTS idx_stories_published ON success_stories(published, sort_order);
-
-    CREATE TABLE IF NOT EXISTS student_projects (
-      id TEXT PRIMARY KEY,
-      sort_order INTEGER NOT NULL,
-      title TEXT NOT NULL,
-      student_author TEXT NOT NULL,
-      category TEXT NOT NULL,
-      description TEXT NOT NULL,
-      technologies_json TEXT NOT NULL,
-      live_url TEXT NOT NULL,
-      github_url TEXT,
-      screenshot_url TEXT,
-      visual_scheme TEXT NOT NULL,
-      highlights_json TEXT NOT NULL,
-      featured BOOLEAN NOT NULL DEFAULT FALSE,
-      published BOOLEAN NOT NULL DEFAULT TRUE
-    );
-    CREATE INDEX IF NOT EXISTS idx_projects_published ON student_projects(published, sort_order);
-
-    CREATE TABLE IF NOT EXISTS student_reviews (
-      id TEXT PRIMARY KEY,
-      sort_order INTEGER NOT NULL,
-      student_name TEXT NOT NULL,
-      initials TEXT NOT NULL,
-      course_name TEXT,
-      rating INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5),
-      review_text TEXT NOT NULL,
-      review_date TEXT NOT NULL,
-      status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'rejected')),
-      featured BOOLEAN NOT NULL DEFAULT FALSE,
-      published BOOLEAN NOT NULL DEFAULT FALSE
-    );
-    CREATE INDEX IF NOT EXISTS idx_reviews_status ON student_reviews(status, published, sort_order);
-
-    CREATE TABLE IF NOT EXISTS admissions (
-      id TEXT PRIMARY KEY,
-      sort_order INTEGER NOT NULL,
-      reference_code TEXT NOT NULL UNIQUE,
-      full_name TEXT NOT NULL,
-      father_name TEXT NOT NULL,
-      whatsapp_number TEXT NOT NULL,
-      email TEXT NOT NULL,
-      city TEXT NOT NULL,
-      course_id TEXT NOT NULL,
-      course_title TEXT NOT NULL,
-      education_qualification TEXT NOT NULL,
-      preferred_timing TEXT NOT NULL,
-      study_mode TEXT NOT NULL CHECK(study_mode IN ('Online', 'Physical')),
-      additional_message TEXT NOT NULL,
-      submitted_at TEXT NOT NULL,
-      status TEXT NOT NULL,
-      admin_notes TEXT
-    );
-    CREATE INDEX IF NOT EXISTS idx_admissions_status ON admissions(status, sort_order);
-
-    CREATE TABLE IF NOT EXISTS gallery_items (
-      id TEXT PRIMARY KEY,
-      sort_order INTEGER NOT NULL,
-      title TEXT NOT NULL,
-      category TEXT NOT NULL,
-      caption TEXT NOT NULL,
-      image_url TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      published BOOLEAN NOT NULL DEFAULT TRUE
-    );
-    CREATE INDEX IF NOT EXISTS idx_gallery_published ON gallery_items(published, sort_order);
-
-    CREATE TABLE IF NOT EXISTS contact_inquiries (
-      id TEXT PRIMARY KEY,
-      sort_order INTEGER NOT NULL,
-      name TEXT NOT NULL,
-      email TEXT NOT NULL,
-      subject TEXT NOT NULL,
-      message TEXT NOT NULL,
-      submitted_at TEXT NOT NULL,
-      status TEXT NOT NULL CHECK(status IN ('New', 'Reviewed')),
-      admin_reply TEXT,
-      replied_at TEXT
-    );
-    CREATE INDEX IF NOT EXISTS idx_inquiries_status ON contact_inquiries(status, sort_order);
-
-    CREATE TABLE IF NOT EXISTS site_config (
-      key TEXT PRIMARY KEY,
-      value_json TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS rate_limits (
-      key TEXT PRIMARY KEY,
-      timestamps_json TEXT NOT NULL,
-      updated_at BIGINT NOT NULL
-    );
-  `);
+async function createPgSchema(sql: NeonSqlClient): Promise<void> {
+  await sql.transaction((txn) => SCHEMA_STATEMENTS.map((stmt) => txn.query(stmt)));
 }
 
-export async function writeAllToPg(pool: Pool, data: AcademyStoreData): Promise<void> {
+export async function writeAllToPg(sql: NeonSqlClient, data: AcademyStoreData): Promise<void> {
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
   const validSessions = data.sessions.filter((s) => s && s.tokenHash && s.expiresAt > now);
 
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
+  await sql.transaction((txn) => {
+    const queries = [
+      txn.query(`DELETE FROM courses`),
+      txn.query(`DELETE FROM success_stories`),
+      txn.query(`DELETE FROM student_projects`),
+      txn.query(`DELETE FROM student_reviews`),
+      txn.query(`DELETE FROM admissions`),
+      txn.query(`DELETE FROM gallery_items`),
+      txn.query(`DELETE FROM contact_inquiries`),
+      txn.query(`DELETE FROM site_config`),
+    ];
 
-    await client.query(`
-      DELETE FROM courses;
-      DELETE FROM success_stories;
-      DELETE FROM student_projects;
-      DELETE FROM student_reviews;
-      DELETE FROM admissions;
-      DELETE FROM gallery_items;
-      DELETE FROM contact_inquiries;
-      DELETE FROM site_config;
-    `);
-
-    const existingAdminRes = await client.query<{ cnt: string }>(`SELECT COUNT(*) AS cnt FROM admin_users`);
-    const existingAdminCount = Number(existingAdminRes.rows[0]?.cnt ?? 0);
-
-    if (existingAdminCount === 0 && data.adminUser) {
-      await client.query(
-        `INSERT INTO admin_users (id, email, password_hash, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [
-          data.adminUser.id,
-          data.adminUser.email,
-          data.adminUser.passwordHash,
-          data.adminUser.createdAt,
-          data.adminUser.updatedAt,
-        ]
+    if (data.adminUser) {
+      queries.push(
+        txn.query(
+          `INSERT INTO admin_users (id, email, password_hash, created_at, updated_at)
+           SELECT $1, $2, $3, $4, $5
+           WHERE NOT EXISTS (SELECT 1 FROM admin_users)
+           ON CONFLICT (id) DO NOTHING`,
+          [
+            data.adminUser.id,
+            data.adminUser.email,
+            data.adminUser.passwordHash,
+            data.adminUser.createdAt,
+            data.adminUser.updatedAt,
+          ]
+        )
       );
 
       for (const session of validSessions) {
         if (session.adminId === data.adminUser.id) {
-          await client.query(
-            `INSERT INTO admin_sessions (token_hash, admin_id, created_at, expires_at)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (token_hash) DO NOTHING`,
-            [session.tokenHash, session.adminId, session.createdAt, session.expiresAt]
+          queries.push(
+            txn.query(
+              `INSERT INTO admin_sessions (token_hash, admin_id, created_at, expires_at)
+               SELECT $1, $2, $3, $4
+               WHERE EXISTS (SELECT 1 FROM admin_users WHERE id = $2)
+               ON CONFLICT (token_hash) DO NOTHING`,
+              [session.tokenHash, session.adminId, session.createdAt, session.expiresAt]
+            )
           );
         }
       }
@@ -264,171 +276,185 @@ export async function writeAllToPg(pool: Pool, data: AcademyStoreData): Promise<
 
     for (let idx = 0; idx < data.courses.length; idx++) {
       const c = data.courses[idx];
-      await client.query(
-        `INSERT INTO courses (
-          id, sort_order, slug, title, category, short_description, full_description,
-          duration, fee, level, schedule, format, visual_theme, image_url, featured,
-          outcomes_json, curriculum_json, published
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
-        [
-          c.id,
-          idx,
-          c.slug,
-          c.title,
-          c.category,
-          c.shortDescription,
-          c.fullDescription,
-          c.duration,
-          c.fee,
-          c.level,
-          c.schedule,
-          c.format,
-          c.visualTheme,
-          c.imageUrl ?? null,
-          Boolean(c.featured),
-          JSON.stringify(c.outcomes ?? []),
-          JSON.stringify(c.curriculum ?? []),
-          Boolean(c.published),
-        ]
+      queries.push(
+        txn.query(
+          `INSERT INTO courses (
+            id, sort_order, slug, title, category, short_description, full_description,
+            duration, fee, level, schedule, format, visual_theme, image_url, featured,
+            outcomes_json, curriculum_json, published
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+          [
+            c.id,
+            idx,
+            c.slug,
+            c.title,
+            c.category,
+            c.shortDescription,
+            c.fullDescription,
+            c.duration,
+            c.fee,
+            c.level,
+            c.schedule,
+            c.format,
+            c.visualTheme,
+            c.imageUrl ?? null,
+            Boolean(c.featured),
+            JSON.stringify(c.outcomes ?? []),
+            JSON.stringify(c.curriculum ?? []),
+            Boolean(c.published),
+          ]
+        )
       );
     }
 
     for (let idx = 0; idx < data.stories.length; idx++) {
       const s = data.stories[idx];
-      await client.query(
-        `INSERT INTO success_stories (
-          id, sort_order, student_name, initials, avatar_tone, photo_url, featured,
-          course_completed, cohort, achievement, "current_role", short_testimonial,
-          full_story, before_text, outcome_text, published
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
-        [
-          s.id,
-          idx,
-          s.studentName,
-          s.initials,
-          s.avatarTone,
-          s.photoUrl ?? null,
-          Boolean(s.featured),
-          s.courseCompleted,
-          s.cohort,
-          s.achievement,
-          s.currentRole,
-          s.shortTestimonial,
-          s.fullStory,
-          s.beforeAfter?.before ?? '',
-          s.beforeAfter?.outcome ?? '',
-          Boolean(s.published),
-        ]
+      queries.push(
+        txn.query(
+          `INSERT INTO success_stories (
+            id, sort_order, student_name, initials, avatar_tone, photo_url, featured,
+            course_completed, cohort, achievement, "current_role", short_testimonial,
+            full_story, before_text, outcome_text, published
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+          [
+            s.id,
+            idx,
+            s.studentName,
+            s.initials,
+            s.avatarTone,
+            s.photoUrl ?? null,
+            Boolean(s.featured),
+            s.courseCompleted,
+            s.cohort,
+            s.achievement,
+            s.currentRole,
+            s.shortTestimonial,
+            s.fullStory,
+            s.beforeAfter?.before ?? '',
+            s.beforeAfter?.outcome ?? '',
+            Boolean(s.published),
+          ]
+        )
       );
     }
 
     for (let idx = 0; idx < data.projects.length; idx++) {
       const p = data.projects[idx];
-      await client.query(
-        `INSERT INTO student_projects (
-          id, sort_order, title, student_author, category, description, technologies_json,
-          live_url, github_url, screenshot_url, visual_scheme, highlights_json, featured, published
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
-        [
-          p.id,
-          idx,
-          p.title,
-          p.studentAuthor,
-          p.category,
-          p.description,
-          JSON.stringify(p.technologies ?? []),
-          p.liveUrl,
-          p.githubUrl ?? null,
-          p.screenshotUrl ?? null,
-          p.visualScheme,
-          JSON.stringify(p.highlights ?? []),
-          Boolean(p.featured),
-          Boolean(p.published),
-        ]
+      queries.push(
+        txn.query(
+          `INSERT INTO student_projects (
+            id, sort_order, title, student_author, category, description, technologies_json,
+            live_url, github_url, screenshot_url, visual_scheme, highlights_json, featured, published
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+          [
+            p.id,
+            idx,
+            p.title,
+            p.studentAuthor,
+            p.category,
+            p.description,
+            JSON.stringify(p.technologies ?? []),
+            p.liveUrl,
+            p.githubUrl ?? null,
+            p.screenshotUrl ?? null,
+            p.visualScheme,
+            JSON.stringify(p.highlights ?? []),
+            Boolean(p.featured),
+            Boolean(p.published),
+          ]
+        )
       );
     }
 
     for (let idx = 0; idx < data.reviews.length; idx++) {
       const r = data.reviews[idx];
-      await client.query(
-        `INSERT INTO student_reviews (
-          id, sort_order, student_name, initials, course_name, rating, review_text,
-          review_date, status, featured, published
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-        [
-          r.id,
-          idx,
-          r.studentName,
-          r.initials,
-          r.courseName ?? null,
-          r.rating,
-          r.reviewText,
-          r.reviewDate,
-          r.status,
-          Boolean(r.featured),
-          Boolean(r.published),
-        ]
+      queries.push(
+        txn.query(
+          `INSERT INTO student_reviews (
+            id, sort_order, student_name, initials, course_name, rating, review_text,
+            review_date, status, featured, published
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+          [
+            r.id,
+            idx,
+            r.studentName,
+            r.initials,
+            r.courseName ?? null,
+            r.rating,
+            r.reviewText,
+            r.reviewDate,
+            r.status,
+            Boolean(r.featured),
+            Boolean(r.published),
+          ]
+        )
       );
     }
 
     for (let idx = 0; idx < data.admissions.length; idx++) {
       const a = data.admissions[idx];
-      await client.query(
-        `INSERT INTO admissions (
-          id, sort_order, reference_code, full_name, father_name, whatsapp_number, email,
-          city, course_id, course_title, education_qualification, preferred_timing,
-          study_mode, additional_message, submitted_at, status, admin_notes
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
-        [
-          a.id,
-          idx,
-          a.referenceCode,
-          a.fullName,
-          a.fatherName,
-          a.whatsappNumber,
-          a.email,
-          a.city,
-          a.courseId,
-          a.courseTitle,
-          a.educationQualification,
-          a.preferredTiming,
-          a.studyMode,
-          a.additionalMessage,
-          a.submittedAt,
-          a.status,
-          a.adminNotes ?? null,
-        ]
+      queries.push(
+        txn.query(
+          `INSERT INTO admissions (
+            id, sort_order, reference_code, full_name, father_name, whatsapp_number, email,
+            city, course_id, course_title, education_qualification, preferred_timing,
+            study_mode, additional_message, submitted_at, status, admin_notes
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+          [
+            a.id,
+            idx,
+            a.referenceCode,
+            a.fullName,
+            a.fatherName,
+            a.whatsappNumber,
+            a.email,
+            a.city,
+            a.courseId,
+            a.courseTitle,
+            a.educationQualification,
+            a.preferredTiming,
+            a.studyMode,
+            a.additionalMessage,
+            a.submittedAt,
+            a.status,
+            a.adminNotes ?? null,
+          ]
+        )
       );
     }
 
     for (let idx = 0; idx < data.gallery.length; idx++) {
       const g = data.gallery[idx];
-      await client.query(
-        `INSERT INTO gallery_items (
-          id, sort_order, title, category, caption, image_url, created_at, published
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [g.id, idx, g.title, g.category, g.caption, g.imageUrl, g.createdAt, Boolean(g.published)]
+      queries.push(
+        txn.query(
+          `INSERT INTO gallery_items (
+            id, sort_order, title, category, caption, image_url, created_at, published
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [g.id, idx, g.title, g.category, g.caption, g.imageUrl, g.createdAt, Boolean(g.published)]
+        )
       );
     }
 
     for (let idx = 0; idx < data.contactInquiries.length; idx++) {
       const inq = data.contactInquiries[idx];
-      await client.query(
-        `INSERT INTO contact_inquiries (
-          id, sort_order, name, email, subject, message, submitted_at, status, admin_reply, replied_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-        [
-          inq.id,
-          idx,
-          inq.name,
-          inq.email,
-          inq.subject,
-          inq.message,
-          inq.submittedAt,
-          inq.status,
-          inq.adminReply ?? null,
-          inq.repliedAt ?? null,
-        ]
+      queries.push(
+        txn.query(
+          `INSERT INTO contact_inquiries (
+            id, sort_order, name, email, subject, message, submitted_at, status, admin_reply, replied_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [
+            inq.id,
+            idx,
+            inq.name,
+            inq.email,
+            inq.subject,
+            inq.message,
+            inq.submittedAt,
+            inq.status,
+            inq.adminReply ?? null,
+            inq.repliedAt ?? null,
+          ]
+        )
       );
     }
 
@@ -440,32 +466,31 @@ export async function writeAllToPg(pool: Pool, data: AcademyStoreData): Promise<
       ['seed_completed', 'true'],
     ];
 
-    const adminAfterRes = await client.query<{ cnt: string }>(`SELECT COUNT(*) AS cnt FROM admin_users`);
-    if (Number(adminAfterRes.rows[0]?.cnt ?? 0) > 0) {
-      configEntries.push(['super_admin_initialized', 'true']);
-    }
-
     for (const [key, val] of configEntries) {
-      await client.query(
-        `INSERT INTO site_config (key, value_json, updated_at) VALUES ($1, $2, $3)`,
-        [key, val, nowIso]
+      queries.push(
+        txn.query(`INSERT INTO site_config (key, value_json, updated_at) VALUES ($1, $2, $3)`, [
+          key,
+          val,
+          nowIso,
+        ])
       );
     }
 
-    await client.query('COMMIT');
-  } catch (err) {
-    try {
-      await client.query('ROLLBACK');
-    } catch {
-      // Ignore secondary rollback error
-    }
-    throw err;
-  } finally {
-    client.release();
-  }
+    queries.push(
+      txn.query(
+        `INSERT INTO site_config (key, value_json, updated_at)
+         SELECT $1, $2, $3
+         WHERE EXISTS (SELECT 1 FROM admin_users)
+         ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at`,
+        ['super_admin_initialized', 'true', nowIso]
+      )
+    );
+
+    return queries;
+  });
 }
 
-export async function readAllFromPg(pool: Pool): Promise<AcademyStoreData> {
+export async function readAllFromPg(sql: NeonSqlClient): Promise<AcademyStoreData> {
   const now = Date.now();
 
   const [
@@ -480,30 +505,21 @@ export async function readAllFromPg(pool: Pool): Promise<AcademyStoreData> {
     inquiryRes,
     configRes,
   ] = await Promise.all([
-    pool.query<{
-      id: string;
-      email: string;
-      password_hash: string;
-      created_at: string;
-      updated_at: string;
-    }>(`SELECT id, email, password_hash, created_at, updated_at FROM admin_users ORDER BY created_at ASC LIMIT 1`),
-    pool.query<{
-      token_hash: string;
-      admin_id: string;
-      created_at: string | number;
-      expires_at: string | number;
-    }>(`SELECT token_hash, admin_id, created_at, expires_at FROM admin_sessions WHERE expires_at > $1`, [now]),
-    pool.query<Record<string, unknown>>(`SELECT * FROM courses ORDER BY sort_order ASC`),
-    pool.query<Record<string, unknown>>(`SELECT * FROM success_stories ORDER BY sort_order ASC`),
-    pool.query<Record<string, unknown>>(`SELECT * FROM student_projects ORDER BY sort_order ASC`),
-    pool.query<Record<string, unknown>>(`SELECT * FROM student_reviews ORDER BY sort_order ASC`),
-    pool.query<Record<string, unknown>>(`SELECT * FROM admissions ORDER BY sort_order ASC`),
-    pool.query<Record<string, unknown>>(`SELECT * FROM gallery_items ORDER BY sort_order ASC`),
-    pool.query<Record<string, unknown>>(`SELECT * FROM contact_inquiries ORDER BY sort_order ASC`),
-    pool.query<{ key: string; value_json: string }>(`SELECT key, value_json FROM site_config`),
+    sql.query(`SELECT id, email, password_hash, created_at, updated_at FROM admin_users ORDER BY created_at ASC LIMIT 1`),
+    sql.query(`SELECT token_hash, admin_id, created_at, expires_at FROM admin_sessions WHERE expires_at > $1`, [now]),
+    sql.query(`SELECT * FROM courses ORDER BY sort_order ASC`),
+    sql.query(`SELECT * FROM success_stories ORDER BY sort_order ASC`),
+    sql.query(`SELECT * FROM student_projects ORDER BY sort_order ASC`),
+    sql.query(`SELECT * FROM student_reviews ORDER BY sort_order ASC`),
+    sql.query(`SELECT * FROM admissions ORDER BY sort_order ASC`),
+    sql.query(`SELECT * FROM gallery_items ORDER BY sort_order ASC`),
+    sql.query(`SELECT * FROM contact_inquiries ORDER BY sort_order ASC`),
+    sql.query(`SELECT key, value_json FROM site_config`),
   ]);
 
-  const adminRow = adminRes.rows[0];
+  const adminRow = adminRes.rows[0] as
+    | { id: string; email: string; password_hash: string; created_at: string; updated_at: string }
+    | undefined;
   const adminUser: SuperAdminAccount | null = adminRow
     ? {
         id: adminRow.id,
@@ -514,7 +530,14 @@ export async function readAllFromPg(pool: Pool): Promise<AcademyStoreData> {
       }
     : null;
 
-  const sessions: AdminSessionRecord[] = sessionRes.rows.map((row) => ({
+  const sessions: AdminSessionRecord[] = (
+    sessionRes.rows as Array<{
+      token_hash: string;
+      admin_id: string;
+      created_at: string | number;
+      expires_at: string | number;
+    }>
+  ).map((row) => ({
     tokenHash: row.token_hash,
     adminId: row.admin_id,
     createdAt: Number(row.created_at),
@@ -631,7 +654,9 @@ export async function readAllFromPg(pool: Pool): Promise<AcademyStoreData> {
     ...(row.replied_at ? { repliedAt: String(row.replied_at) } : {}),
   }));
 
-  const configMap = new Map(configRes.rows.map((r) => [r.key, r.value_json]));
+  const configMap = new Map(
+    (configRes.rows as Array<{ key: string; value_json: string }>).map((r) => [r.key, r.value_json])
+  );
   const defaults = createInitialStoreData();
 
   const homepageRaw = configMap.get('homepageContent');
@@ -660,33 +685,33 @@ export async function readAllFromPg(pool: Pool): Promise<AcademyStoreData> {
   });
 }
 
-async function seedPgIfEmpty(pool: Pool): Promise<void> {
+async function seedPgIfEmpty(sql: NeonSqlClient): Promise<void> {
   const [seedRes, configCountRes, adminCountRes, coursesCountRes, projectsCountRes, storiesCountRes] =
     await Promise.all([
-      pool.query<{ value_json: string }>(`SELECT value_json FROM site_config WHERE key = 'seed_completed'`),
-      pool.query<{ cnt: string }>(`SELECT COUNT(*) AS cnt FROM site_config`),
-      pool.query<{ cnt: string }>(`SELECT COUNT(*) AS cnt FROM admin_users`),
-      pool.query<{ cnt: string }>(`SELECT COUNT(*) AS cnt FROM courses`),
-      pool.query<{ cnt: string }>(`SELECT COUNT(*) AS cnt FROM student_projects`),
-      pool.query<{ cnt: string }>(`SELECT COUNT(*) AS cnt FROM success_stories`),
+      sql.query(`SELECT value_json FROM site_config WHERE key = 'seed_completed'`),
+      sql.query(`SELECT COUNT(*) AS cnt FROM site_config`),
+      sql.query(`SELECT COUNT(*) AS cnt FROM admin_users`),
+      sql.query(`SELECT COUNT(*) AS cnt FROM courses`),
+      sql.query(`SELECT COUNT(*) AS cnt FROM student_projects`),
+      sql.query(`SELECT COUNT(*) AS cnt FROM success_stories`),
     ]);
 
   const hasSeedFlag = seedRes.rows.length > 0;
-  const adminCount = Number(adminCountRes.rows[0]?.cnt ?? 0);
+  const adminCount = Number((adminCountRes.rows[0] as { cnt?: string } | undefined)?.cnt ?? 0);
   const alreadyInitialized =
     hasSeedFlag ||
-    Number(configCountRes.rows[0]?.cnt ?? 0) > 0 ||
+    Number((configCountRes.rows[0] as { cnt?: string } | undefined)?.cnt ?? 0) > 0 ||
     adminCount > 0 ||
-    Number(coursesCountRes.rows[0]?.cnt ?? 0) > 0 ||
-    Number(projectsCountRes.rows[0]?.cnt ?? 0) > 0 ||
-    Number(storiesCountRes.rows[0]?.cnt ?? 0) > 0;
+    Number((coursesCountRes.rows[0] as { cnt?: string } | undefined)?.cnt ?? 0) > 0 ||
+    Number((projectsCountRes.rows[0] as { cnt?: string } | undefined)?.cnt ?? 0) > 0 ||
+    Number((storiesCountRes.rows[0] as { cnt?: string } | undefined)?.cnt ?? 0) > 0;
 
   let initial: AcademyStoreData | null = null;
 
   if (!alreadyInitialized) {
     initial = createInitialStoreData();
   } else if (!hasSeedFlag) {
-    await pool.query(
+    await sql.query(
       `INSERT INTO site_config (key, value_json, updated_at)
        VALUES ($1, $2, $3)
        ON CONFLICT (key) DO NOTHING`,
@@ -695,7 +720,7 @@ async function seedPgIfEmpty(pool: Pool): Promise<void> {
   }
 
   if (adminCount > 0) {
-    await pool.query(
+    await sql.query(
       `INSERT INTO site_config (key, value_json, updated_at)
        VALUES ($1, $2, $3)
        ON CONFLICT (key) DO NOTHING`,
@@ -716,38 +741,42 @@ async function seedPgIfEmpty(pool: Pool): Promise<void> {
       if (initial) {
         initial.adminUser = adminRecord;
       } else {
-        await createSingleSuperAdminInPg(pool, adminRecord);
+        await createSingleSuperAdminInPg(sql, adminRecord);
       }
     }
   }
 
   if (initial) {
-    await writeAllToPg(pool, initial);
+    await writeAllToPg(sql, initial);
   }
 }
 
-export async function getPostgresPool(): Promise<Pool> {
-  if (poolInstance) {
-    return poolInstance;
+export async function getPostgresPool(): Promise<NeonSqlClient> {
+  const connectionString = getPostgresConnectionString();
+  if (!connectionString) {
+    throw new Error('DATABASE_URL is required for Neon PostgreSQL.');
   }
+
+  if (sqlClient && cachedConnectionString === connectionString) {
+    return sqlClient;
+  }
+
+  if (cachedConnectionString !== connectionString) {
+    sqlClient = null;
+    initPromise = null;
+    cachedConnectionString = connectionString;
+  }
+
   if (!initPromise) {
     initPromise = (async () => {
-      const connectionString = process.env.DATABASE_URL?.trim();
-      if (!connectionString) {
-        throw new Error('DATABASE_URL is required for Neon PostgreSQL.');
-      }
-      const pool = new Pool({
-        connectionString,
-        max: 5,
-        idleTimeoutMillis: 15_000,
-        connectionTimeoutMillis: 10_000,
-      });
-      await createPgSchema(pool);
-      await seedPgIfEmpty(pool);
-      poolInstance = pool;
-      return pool;
+      const sql = neon(connectionString, { fullResults: true });
+      await createPgSchema(sql);
+      await seedPgIfEmpty(sql);
+      sqlClient = sql;
+      return sql;
     })().catch((err) => {
       initPromise = null;
+      sqlClient = null;
       throw err;
     });
   }
@@ -755,24 +784,23 @@ export async function getPostgresPool(): Promise<Pool> {
 }
 
 export async function getAdminAuthSnapshotFromPg(
-  pool: Pool,
+  sql: NeonSqlClient,
   rawSessionTokenHash?: string
 ): Promise<AdminAuthSnapshot> {
   const now = Date.now();
   const [countRes, adminRes] = await Promise.all([
-    pool.query<{ cnt: string }>(`SELECT COUNT(*) AS cnt FROM admin_users`),
-    pool.query<{
-      id: string;
-      email: string;
-      password_hash: string;
-      created_at: string;
-      updated_at: string;
-    }>(`SELECT id, email, password_hash, created_at, updated_at FROM admin_users ORDER BY created_at ASC LIMIT 1`),
+    sql.query(`SELECT COUNT(*) AS cnt FROM admin_users`),
+    sql.query(
+      `SELECT id, email, password_hash, created_at, updated_at FROM admin_users ORDER BY created_at ASC LIMIT 1`
+    ),
   ]);
 
-  const adminRow = adminRes.rows[0];
+  const adminRow = adminRes.rows[0] as
+    | { id: string; email: string; password_hash: string; created_at: string; updated_at: string }
+    | undefined;
+  const countVal = Number((countRes.rows[0] as { cnt?: string } | undefined)?.cnt ?? 0);
   const adminUser: SuperAdminAccount | null =
-    Number(countRes.rows[0]?.cnt ?? 0) > 0 && adminRow
+    countVal > 0 && adminRow
       ? {
           id: adminRow.id,
           email: adminRow.email,
@@ -787,14 +815,16 @@ export async function getAdminAuthSnapshotFromPg(
   let sessionTokenHash: string | null = null;
 
   if (adminUser && rawSessionTokenHash) {
-    const sessionRes = await pool.query<{ token_hash: string; admin_id: string; expires_at: string | number }>(
+    const sessionRes = await sql.query(
       `SELECT token_hash, admin_id, expires_at
        FROM admin_sessions
        WHERE token_hash = $1 AND admin_id = $2 AND expires_at > $3
        LIMIT 1`,
       [rawSessionTokenHash, adminUser.id, now]
     );
-    const sessionRow = sessionRes.rows[0];
+    const sessionRow = sessionRes.rows[0] as
+      | { token_hash: string; admin_id: string; expires_at: string | number }
+      | undefined;
     if (sessionRow) {
       authenticated = true;
       sessionTokenHash = sessionRow.token_hash;
@@ -811,126 +841,88 @@ export async function getAdminAuthSnapshotFromPg(
 }
 
 export async function createSingleSuperAdminInPg(
-  pool: Pool,
+  sql: NeonSqlClient,
   account: SuperAdminAccount
 ): Promise<{ conflict: boolean; account?: SuperAdminAccount }> {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    await client.query('LOCK TABLE admin_users IN SHARE ROW EXCLUSIVE MODE');
-    const countRes = await client.query<{ cnt: string }>(`SELECT COUNT(*) AS cnt FROM admin_users`);
-    if (Number(countRes.rows[0]?.cnt ?? 0) > 0) {
-      await client.query('ROLLBACK');
-      return { conflict: true };
-    }
+  const inserted = await sql.query(
+    `INSERT INTO admin_users (id, email, password_hash, created_at, updated_at)
+     SELECT $1, $2, $3, $4, $5
+     WHERE NOT EXISTS (SELECT 1 FROM admin_users)
+     ON CONFLICT (id) DO NOTHING
+     RETURNING id`,
+    [account.id, account.email, account.passwordHash, account.createdAt, account.updatedAt]
+  );
 
-    await client.query(
-      `INSERT INTO admin_users (id, email, password_hash, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [account.id, account.email, account.passwordHash, account.createdAt, account.updatedAt]
-    );
+  if (inserted.rows.length === 0) {
+    return { conflict: true };
+  }
 
-    await client.query(`DELETE FROM admin_sessions`);
-    await client.query(
+  await sql.transaction((txn) => [
+    txn.query(`DELETE FROM admin_sessions WHERE admin_id != $1`, [account.id]),
+    txn.query(
       `INSERT INTO site_config (key, value_json, updated_at)
        VALUES ($1, $2, $3)
        ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at`,
       ['super_admin_initialized', 'true', account.createdAt]
-    );
+    ),
+  ]);
 
-    await client.query('COMMIT');
-    return { conflict: false, account };
-  } catch (err) {
-    try {
-      await client.query('ROLLBACK');
-    } catch {
-      // Ignore rollback error
-    }
-    throw err;
-  } finally {
-    client.release();
-  }
+  return { conflict: false, account };
 }
 
-export async function createAdminSessionInPg(pool: Pool, session: AdminSessionRecord): Promise<void> {
+export async function createAdminSessionInPg(
+  sql: NeonSqlClient,
+  session: AdminSessionRecord
+): Promise<void> {
   const now = Date.now();
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    await client.query(`DELETE FROM admin_sessions WHERE expires_at <= $1`, [now]);
-    await client.query(
+  await sql.transaction((txn) => [
+    txn.query(`DELETE FROM admin_sessions WHERE expires_at <= $1`, [now]),
+    txn.query(
       `INSERT INTO admin_sessions (token_hash, admin_id, created_at, expires_at)
        VALUES ($1, $2, $3, $4)
        ON CONFLICT (token_hash) DO UPDATE
        SET admin_id = EXCLUDED.admin_id, created_at = EXCLUDED.created_at, expires_at = EXCLUDED.expires_at`,
       [session.tokenHash, session.adminId, session.createdAt, session.expiresAt]
-    );
-    await client.query('COMMIT');
-  } catch (err) {
-    try {
-      await client.query('ROLLBACK');
-    } catch {
-      // Ignore rollback error
-    }
-    throw err;
-  } finally {
-    client.release();
-  }
+    ),
+  ]);
 }
 
-export async function deleteAdminSessionFromPg(pool: Pool, tokenHash: string): Promise<void> {
-  await pool.query(`DELETE FROM admin_sessions WHERE token_hash = $1`, [tokenHash]);
+export async function deleteAdminSessionFromPg(sql: NeonSqlClient, tokenHash: string): Promise<void> {
+  await sql.query(`DELETE FROM admin_sessions WHERE token_hash = $1`, [tokenHash]);
 }
 
 export async function updateAdminPasswordInPg(
-  pool: Pool,
+  sql: NeonSqlClient,
   adminId: string,
   nextPasswordHash: string,
   keepTokenHash?: string
 ): Promise<boolean> {
   const nowIso = new Date().toISOString();
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const res = await client.query(
-      `UPDATE admin_users SET password_hash = $1, updated_at = $2 WHERE id = $3`,
+  const results = await sql.transaction((txn) => [
+    txn.query(
+      `UPDATE admin_users SET password_hash = $1, updated_at = $2 WHERE id = $3 RETURNING id`,
       [nextPasswordHash, nowIso, adminId]
-    );
-    if ((res.rowCount ?? 0) === 0) {
-      await client.query('ROLLBACK');
-      return false;
-    }
-    if (keepTokenHash) {
-      await client.query(
-        `DELETE FROM admin_sessions WHERE admin_id = $1 AND token_hash != $2`,
-        [adminId, keepTokenHash]
-      );
-    } else {
-      await client.query(`DELETE FROM admin_sessions WHERE admin_id = $1`, [adminId]);
-    }
-    await client.query('COMMIT');
-    return true;
-  } catch (err) {
-    try {
-      await client.query('ROLLBACK');
-    } catch {
-      // Ignore rollback error
-    }
-    throw err;
-  } finally {
-    client.release();
-  }
+    ),
+    keepTokenHash
+      ? txn.query(`DELETE FROM admin_sessions WHERE admin_id = $1 AND token_hash != $2`, [
+          adminId,
+          keepTokenHash,
+        ])
+      : txn.query(`DELETE FROM admin_sessions WHERE admin_id = $1`, [adminId]),
+  ]);
+
+  return results[0].rows.length > 0;
 }
 
 export async function deleteRecordByIdFromPg(
-  pool: Pool,
+  sql: NeonSqlClient,
   table: DeletableEntityTable,
   id: string
 ): Promise<boolean> {
   if (!ALLOWED_DELETE_TABLES.has(table)) {
     throw new Error(`Unsupported delete table: ${table}`);
   }
-  const res = await pool.query(`DELETE FROM ${table} WHERE id = $1`, [id]);
+  const res = await sql.query(`DELETE FROM ${table} WHERE id = $1`, [id]);
   return (res.rowCount ?? 0) > 0;
 }
 
@@ -939,61 +931,49 @@ export async function checkRateLimitInPg(
   windowMs: number,
   maxAttempts: number
 ): Promise<{ allowed: boolean; retryAfterSec: number }> {
-  const pool = await getPostgresPool();
+  const sql = await getPostgresPool();
   const now = Date.now();
   const cutoff = now - windowMs;
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const res = await client.query<{ timestamps_json: string }>(
-      `SELECT timestamps_json FROM rate_limits WHERE key = $1 FOR UPDATE`,
-      [key]
-    );
-    let timestamps: number[] = [];
-    if (res.rows[0]?.timestamps_json) {
-      const parsed = parseJsonSafe<unknown>(res.rows[0].timestamps_json, []);
-      if (Array.isArray(parsed)) {
-        timestamps = parsed.filter((t): t is number => typeof t === 'number' && t > cutoff);
-      }
-    }
 
-    if (timestamps.length >= maxAttempts) {
-      const oldest = timestamps[0];
-      const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
-      await client.query(
-        `INSERT INTO rate_limits (key, timestamps_json, updated_at)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (key) DO UPDATE SET timestamps_json = EXCLUDED.timestamps_json, updated_at = EXCLUDED.updated_at`,
-        [key, JSON.stringify(timestamps), now]
-      );
-      await client.query('COMMIT');
-      return { allowed: false, retryAfterSec };
-    }
+  const existingRes = await sql.query(
+    `SELECT timestamps_json FROM rate_limits WHERE key = $1 LIMIT 1`,
+    [key]
+  );
 
-    timestamps.push(now);
-    await client.query(
+  let timestamps: number[] = [];
+  const row = existingRes.rows[0] as { timestamps_json?: string } | undefined;
+  if (row?.timestamps_json) {
+    const parsed = parseJsonSafe<unknown>(row.timestamps_json, []);
+    if (Array.isArray(parsed)) {
+      timestamps = parsed.filter((t): t is number => typeof t === 'number' && t > cutoff);
+    }
+  }
+
+  if (timestamps.length >= maxAttempts) {
+    const oldest = timestamps[0];
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+    await sql.query(
       `INSERT INTO rate_limits (key, timestamps_json, updated_at)
        VALUES ($1, $2, $3)
        ON CONFLICT (key) DO UPDATE SET timestamps_json = EXCLUDED.timestamps_json, updated_at = EXCLUDED.updated_at`,
       [key, JSON.stringify(timestamps), now]
     );
-    await client.query('COMMIT');
-    return { allowed: true, retryAfterSec: 0 };
-  } catch (err) {
-    try {
-      await client.query('ROLLBACK');
-    } catch {
-      // Ignore rollback error
-    }
-    throw err;
-  } finally {
-    client.release();
+    return { allowed: false, retryAfterSec };
   }
+
+  timestamps.push(now);
+  await sql.query(
+    `INSERT INTO rate_limits (key, timestamps_json, updated_at)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (key) DO UPDATE SET timestamps_json = EXCLUDED.timestamps_json, updated_at = EXCLUDED.updated_at`,
+    [key, JSON.stringify(timestamps), now]
+  );
+  return { allowed: true, retryAfterSec: 0 };
 }
 
 export async function resetRateLimitInPg(key: string): Promise<void> {
-  const pool = await getPostgresPool();
-  await pool.query(`DELETE FROM rate_limits WHERE key = $1`, [key]);
+  const sql = await getPostgresPool();
+  await sql.query(`DELETE FROM rate_limits WHERE key = $1`, [key]);
 }
 
 export async function checkPostgresHealth(): Promise<{
@@ -1003,29 +983,28 @@ export async function checkPostgresHealth(): Promise<{
   courses: number;
   admissions: number;
 }> {
-  const pool = await getPostgresPool();
+  const sql = await getPostgresPool();
   const [pingRes, courseRes, admissionRes] = await Promise.all([
-    pool.query<{ ping: number }>(`SELECT 1 AS ping`),
-    pool.query<{ cnt: string }>(`SELECT COUNT(*) AS cnt FROM courses`),
-    pool.query<{ cnt: string }>(`SELECT COUNT(*) AS cnt FROM admissions`),
+    sql.query(`SELECT 1 AS ping`),
+    sql.query(`SELECT COUNT(*) AS cnt FROM courses`),
+    sql.query(`SELECT COUNT(*) AS cnt FROM admissions`),
   ]);
 
+  const pingVal = (pingRes.rows[0] as { ping?: number } | undefined)?.ping;
+  const courseCnt = (courseRes.rows[0] as { cnt?: string } | undefined)?.cnt;
+  const admissionCnt = (admissionRes.rows[0] as { cnt?: string } | undefined)?.cnt;
+
   return {
-    ok: pingRes.rows[0]?.ping === 1,
+    ok: pingVal === 1,
     engine: 'postgresql',
     databaseFile: 'neon-postgresql',
-    courses: Number(courseRes.rows[0]?.cnt ?? 0),
-    admissions: Number(admissionRes.rows[0]?.cnt ?? 0),
+    courses: Number(courseCnt ?? 0),
+    admissions: Number(admissionCnt ?? 0),
   };
 }
 
 export async function shutdownPostgres(): Promise<void> {
-  if (!poolInstance) return;
-  try {
-    await poolInstance.end();
-  } catch {
-    // Ignore pool shutdown errors
-  }
-  poolInstance = null;
+  sqlClient = null;
   initPromise = null;
+  cachedConnectionString = null;
 }

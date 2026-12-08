@@ -197,23 +197,23 @@ export function HomepageRenderer({
   const renderSection = (section: HomepageSectionConfig) => {
     if (section.key === 'hero') {
       return (
-        <section className="relative overflow-hidden bg-gradient-to-br from-[#EAF5FF] via-[#F5F9FD] to-white dark:from-[#0E1A2E] dark:via-[#0D1728] dark:to-[#0B1320] border-b border-[#DCEBFA] dark:border-[#1E2E47]">
+        <section className="relative overflow-hidden bg-[#EAF5FF] bg-[linear-gradient(135deg,#EAF5FF_0%,#F5F9FD_52%,#FFFFFF_100%)] dark:bg-[#0E1A2E] dark:bg-[linear-gradient(135deg,#10213B_0%,#0E1A2E_52%,#0B1526_100%)] border-b border-[#DCEBFA] dark:border-[#1E2E47]">
           <div
-            className="pointer-events-none absolute -top-24 right-0 w-[460px] h-[460px] rounded-full bg-[#69B7F7]/15 dark:bg-[#69B7F7]/10 blur-3xl"
+            className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_85%_15%,rgba(105,183,247,0.16),transparent_55%)] dark:bg-[radial-gradient(circle_at_85%_18%,rgba(105,183,247,0.12),transparent_52%)]"
             aria-hidden="true"
           />
           <div
-            className="pointer-events-none absolute -bottom-24 -left-16 w-[360px] h-[360px] rounded-full bg-[#1677D2]/10 dark:bg-[#1677D2]/15 blur-3xl"
+            className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_15%_85%,rgba(22,119,210,0.10),transparent_50%)] dark:bg-[radial-gradient(circle_at_15%_85%,rgba(22,119,210,0.14),transparent_52%)]"
             aria-hidden="true"
           />
 
-          <div className="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-14 sm:py-20 lg:py-24">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-center">
+          <div className="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 sm:py-20 lg:py-24">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 sm:gap-10 lg:gap-12 items-center">
               <motion.div
-                initial={isPreview ? false : { opacity: 0, y: 14 }}
+                initial={false}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
-                className="lg:col-span-6 space-y-6"
+                className="lg:col-span-6 space-y-5 sm:space-y-6 min-w-0"
               >
                 <p className="text-sm font-semibold text-[#1677D2] dark:text-[#69B7F7]">
                   {homepageContent.heroBadge}
@@ -228,7 +228,7 @@ export function HomepageRenderer({
                 </p>
 
                 {(controls.showCoursesSection || controls.showAdmissionForm) && (
-                  <div className="flex flex-wrap items-center gap-3.5 pt-2">
+                  <div className="flex flex-wrap items-center gap-3.5 pt-1 sm:pt-2">
                     {controls.showCoursesSection && (
                       <Link
                         to="/courses"
@@ -249,20 +249,20 @@ export function HomepageRenderer({
                   </div>
                 )}
 
-                <div className="pt-3 flex flex-wrap items-center gap-x-6 gap-y-2 text-xs sm:text-sm text-[#173B63]/75 dark:text-slate-300">
+                <div className="pt-2 sm:pt-3 flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-x-4 gap-y-1.5 text-xs sm:text-sm text-[#173B63]/75 dark:text-slate-300">
                   <span>Online & On-Campus Batches</span>
-                  <span aria-hidden="true" className="text-[#69B7F7]">·</span>
+                  <span aria-hidden="true" className="hidden sm:inline text-[#69B7F7]">·</span>
                   <span>Portfolio-Driven Training</span>
-                  <span aria-hidden="true" className="text-[#69B7F7]">·</span>
+                  <span aria-hidden="true" className="hidden sm:inline text-[#69B7F7]">·</span>
                   <span>Dedicated Mentor Feedback</span>
                 </div>
               </motion.div>
 
               <motion.div
-                initial={isPreview ? false : { opacity: 0, y: 18 }}
+                initial={isPreview ? false : { opacity: 0, y: 14 }}
                 animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.45, delay: 0.08, ease: [0.16, 1, 0.3, 1] }}
-                className="lg:col-span-6"
+                transition={{ duration: 0.4, delay: 0.06, ease: [0.16, 1, 0.3, 1] }}
+                className="lg:col-span-6 min-w-0"
               >
                 <HeroDeviceShowcase
                   heroImageUrl={homepageContent.heroImageUrl}

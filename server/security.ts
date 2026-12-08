@@ -97,6 +97,14 @@ function isRequestHttps(req: Request): boolean {
   return false;
 }
 
+function isCrossSiteContext(req: Request): boolean {
+  const secFetchSite = req.get('sec-fetch-site')?.trim().toLowerCase();
+  if (secFetchSite === 'cross-site') return true;
+  const secFetchDest = req.get('sec-fetch-dest')?.trim().toLowerCase();
+  if (secFetchDest === 'iframe') return true;
+  return false;
+}
+
 export function setSessionCookie(req: Request, res: Response, rawToken: string, maxAgeMs: number): void {
   const maxAgeSeconds = Math.floor(maxAgeMs / 1000);
   const parts = [
@@ -106,7 +114,11 @@ export function setSessionCookie(req: Request, res: Response, rawToken: string, 
     `Max-Age=${maxAgeSeconds}`,
   ];
   if (isRequestHttps(req)) {
-    parts.push('SameSite=None', 'Secure', 'Partitioned');
+    if (isCrossSiteContext(req)) {
+      parts.push('SameSite=None', 'Secure', 'Partitioned');
+    } else {
+      parts.push('SameSite=Lax', 'Secure');
+    }
   } else {
     parts.push('SameSite=Lax');
   }
@@ -116,7 +128,11 @@ export function setSessionCookie(req: Request, res: Response, rawToken: string, 
 export function clearSessionCookie(req: Request, res: Response): void {
   const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'Max-Age=0'];
   if (isRequestHttps(req)) {
-    parts.push('SameSite=None', 'Secure', 'Partitioned');
+    if (isCrossSiteContext(req)) {
+      parts.push('SameSite=None', 'Secure', 'Partitioned');
+    } else {
+      parts.push('SameSite=Lax', 'Secure');
+    }
   } else {
     parts.push('SameSite=Lax');
   }

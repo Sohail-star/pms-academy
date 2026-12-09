@@ -12,6 +12,7 @@ import {
   createSessionToken,
   detectImageExtension,
   getClientIp,
+  getCookieValues,
   getInitials,
   hashPassword,
   hashSessionToken,
@@ -20,7 +21,6 @@ import {
   isValidEmail,
   isValidOptionalHttpUrl,
   isVercelBlobUrl,
-  parseCookies,
   resetAuthRateLimit,
   setSessionCookie,
   verifyCsrf,
@@ -134,24 +134,24 @@ function getBlobAuthOptions(req?: Request): BlobAuthOptions {
 
 async function requireAdmin(req: AdminRequest, res: Response, next: NextFunction): Promise<void> {
   try {
-    const cookies = parseCookies(req.headers.cookie);
-    const rawToken = cookies[SESSION_COOKIE_NAME];
-    if (!rawToken) {
+    const rawTokens = getCookieValues(req.headers.cookie, SESSION_COOKIE_NAME);
+    if (rawTokens.length === 0) {
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
 
-    const tokenHash = hashSessionToken(rawToken);
-    const auth = await getAuthStatusFromStore(tokenHash);
-
-    if (!auth.authenticated || !auth.adminUser || !auth.sessionTokenHash) {
-      res.status(401).json({ error: 'Session expired or invalid.' });
-      return;
+    for (const rawToken of rawTokens) {
+      const tokenHash = hashSessionToken(rawToken);
+      const auth = await getAuthStatusFromStore(tokenHash);
+      if (auth.authenticated && auth.adminUser && auth.sessionTokenHash) {
+        req.adminEmail = auth.adminUser.email;
+        req.sessionTokenHash = auth.sessionTokenHash;
+        next();
+        return;
+      }
     }
 
-    req.adminEmail = auth.adminUser.email;
-    req.sessionTokenHash = auth.sessionTokenHash;
-    next();
+    res.status(401).json({ error: 'Session expired or invalid.' });
   } catch (err) {
     next(err);
   }
@@ -656,15 +656,30 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   app.get('/api/admin/auth/status', async (req, res, next) => {
     try {
-      const cookies = parseCookies(req.headers.cookie);
-      const rawToken = cookies[SESSION_COOKIE_NAME];
-      const tokenHash = rawToken ? hashSessionToken(rawToken) : undefined;
-      const auth = await getAuthStatusFromStore(tokenHash);
+      const rawTokens = getCookieValues(req.headers.cookie, SESSION_COOKIE_NAME);
+      if (rawTokens.length === 0) {
+        const auth = await getAuthStatusFromStore();
+        res.json({
+          authenticated: false,
+          email: null,
+          setupRequired: auth.setupRequired,
+        });
+        return;
+      }
+
+      let lastAuth = await getAuthStatusFromStore(hashSessionToken(rawTokens[0]));
+      if (!lastAuth.authenticated) {
+        for (let i = 1; i < rawTokens.length; i++) {
+          const candidate = await getAuthStatusFromStore(hashSessionToken(rawTokens[i]));
+          lastAuth = candidate;
+          if (candidate.authenticated) break;
+        }
+      }
 
       res.json({
-        authenticated: auth.authenticated,
-        email: auth.email,
-        setupRequired: auth.setupRequired,
+        authenticated: lastAuth.authenticated,
+        email: lastAuth.email,
+        setupRequired: lastAuth.setupRequired,
       });
     } catch (err) {
       next(err);
@@ -782,9 +797,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   app.post('/api/admin/auth/logout', requireCsrf, async (req, res, next) => {
     try {
-      const cookies = parseCookies(req.headers.cookie);
-      const rawToken = cookies[SESSION_COOKIE_NAME];
-      if (rawToken) {
+      const rawTokens = getCookieValues(req.headers.cookie, SESSION_COOKIE_NAME);
+      for (const rawToken of rawTokens) {
         const tokenHash = hashSessionToken(rawToken);
         await deleteAdminSessionFromStore(tokenHash);
       }

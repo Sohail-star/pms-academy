@@ -62,6 +62,29 @@ export function hashSessionToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken).digest('hex');
 }
 
+export function getCookieValues(cookieHeader: string | undefined, name: string): string[] {
+  const values: string[] = [];
+  if (!cookieHeader) return values;
+
+  for (const part of cookieHeader.split(';')) {
+    const eqIndex = part.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = part.slice(0, eqIndex).trim();
+    if (key !== name) continue;
+    const rawValue = part.slice(eqIndex + 1).trim();
+    let decoded = rawValue;
+    try {
+      decoded = decodeURIComponent(rawValue);
+    } catch {
+      decoded = rawValue;
+    }
+    if (decoded) {
+      values.push(decoded);
+    }
+  }
+  return values;
+}
+
 export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
   const cookies: Record<string, string> = {};
   if (!cookieHeader) return cookies;
@@ -97,14 +120,6 @@ function isRequestHttps(req: Request): boolean {
   return false;
 }
 
-function isCrossSiteContext(req: Request): boolean {
-  const secFetchSite = req.get('sec-fetch-site')?.trim().toLowerCase();
-  if (secFetchSite === 'cross-site') return true;
-  const secFetchDest = req.get('sec-fetch-dest')?.trim().toLowerCase();
-  if (secFetchDest === 'iframe') return true;
-  return false;
-}
-
 export function setSessionCookie(req: Request, res: Response, rawToken: string, maxAgeMs: number): void {
   const maxAgeSeconds = Math.floor(maxAgeMs / 1000);
   const parts = [
@@ -114,11 +129,7 @@ export function setSessionCookie(req: Request, res: Response, rawToken: string, 
     `Max-Age=${maxAgeSeconds}`,
   ];
   if (isRequestHttps(req)) {
-    if (isCrossSiteContext(req)) {
-      parts.push('SameSite=None', 'Secure', 'Partitioned');
-    } else {
-      parts.push('SameSite=Lax', 'Secure');
-    }
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
   } else {
     parts.push('SameSite=Lax');
   }
@@ -126,17 +137,15 @@ export function setSessionCookie(req: Request, res: Response, rawToken: string, 
 }
 
 export function clearSessionCookie(req: Request, res: Response): void {
-  const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'Max-Age=0'];
+  const base = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'Max-Age=0'];
   if (isRequestHttps(req)) {
-    if (isCrossSiteContext(req)) {
-      parts.push('SameSite=None', 'Secure', 'Partitioned');
-    } else {
-      parts.push('SameSite=Lax', 'Secure');
-    }
+    res.setHeader('Set-Cookie', [
+      [...base, 'SameSite=None', 'Secure', 'Partitioned'].join('; '),
+      [...base, 'SameSite=Lax', 'Secure'].join('; '),
+    ]);
   } else {
-    parts.push('SameSite=Lax');
+    res.setHeader('Set-Cookie', [...base, 'SameSite=Lax'].join('; '));
   }
-  res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 // In-memory sliding-window rate limiter for auth endpoints

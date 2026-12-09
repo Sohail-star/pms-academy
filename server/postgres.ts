@@ -1444,36 +1444,34 @@ export async function updateHomepageContentInPg(
   patch: HomepageUpdatePatch
 ): Promise<HomepageContent> {
   const defaults = hydrateHomepageContent();
-  const { promoBanner, clearHeroImageUrl, ...topPatch } = patch;
+  const { promoBanner, clearHeroImageUrl, ...restTopPatch } = patch;
+  const topPatch = {
+    ...restTopPatch,
+    ...(clearHeroImageUrl ? { heroImageUrl: '' } : {}),
+  };
   const topJson = JSON.stringify(topPatch);
   const promoJson = promoBanner ? JSON.stringify(promoBanner) : null;
-  const unsetKeys = clearHeroImageUrl ? ['heroImageUrl'] : [];
   const nowIso = new Date().toISOString();
   const initialMerged = hydrateHomepageContent({
     ...topPatch,
     ...(promoBanner ? { promoBanner } : {}),
   });
-  if (clearHeroImageUrl) {
-    delete initialMerged.heroImageUrl;
-  }
 
   const res = await sql.query(
     `INSERT INTO site_config (key, value_json, updated_at)
      VALUES ('homepageContent', $1, $2)
      ON CONFLICT (key) DO UPDATE SET
        value_json = (
-         (
-           $3::jsonb
-           || COALESCE(NULLIF(site_config.value_json, '')::jsonb, '{}'::jsonb)
-           || $4::jsonb
-           || CASE
-                WHEN $5::text IS NOT NULL THEN jsonb_build_object(
-                  'promoBanner',
-                  ($6::jsonb || COALESCE(site_config.value_json::jsonb -> 'promoBanner', '{}'::jsonb) || $5::jsonb)
-                )
-                ELSE '{}'::jsonb
-              END
-         ) - $7::text[]
+         $3::jsonb
+         || COALESCE(NULLIF(site_config.value_json, '')::jsonb, '{}'::jsonb)
+         || $4::jsonb
+         || CASE
+              WHEN $5::text IS NOT NULL THEN jsonb_build_object(
+                'promoBanner',
+                ($6::jsonb || COALESCE(site_config.value_json::jsonb -> 'promoBanner', '{}'::jsonb) || $5::jsonb)
+              )
+              ELSE '{}'::jsonb
+            END
        )::text,
        updated_at = $2
      RETURNING value_json`,
@@ -1484,7 +1482,6 @@ export async function updateHomepageContentInPg(
       topJson,
       promoJson,
       JSON.stringify(defaults.promoBanner),
-      unsetKeys,
     ]
   );
 
@@ -1497,36 +1494,34 @@ export async function updateAboutContentInPg(
   patch: AboutUpdatePatch
 ): Promise<AboutContent> {
   const defaults = hydrateAboutContent();
-  const { sectionVisibility, clearShowcaseImageUrl, ...topPatch } = patch;
+  const { sectionVisibility, clearShowcaseImageUrl, ...restTopPatch } = patch;
+  const topPatch = {
+    ...restTopPatch,
+    ...(clearShowcaseImageUrl ? { showcaseImageUrl: '' } : {}),
+  };
   const topJson = JSON.stringify(topPatch);
   const visJson = sectionVisibility ? JSON.stringify(sectionVisibility) : null;
-  const unsetKeys = clearShowcaseImageUrl ? ['showcaseImageUrl'] : [];
   const nowIso = new Date().toISOString();
   const initialMerged = hydrateAboutContent({
     ...topPatch,
     ...(sectionVisibility ? { sectionVisibility } : {}),
   });
-  if (clearShowcaseImageUrl) {
-    delete initialMerged.showcaseImageUrl;
-  }
 
   const res = await sql.query(
     `INSERT INTO site_config (key, value_json, updated_at)
      VALUES ('aboutContent', $1, $2)
      ON CONFLICT (key) DO UPDATE SET
        value_json = (
-         (
-           $3::jsonb
-           || COALESCE(NULLIF(site_config.value_json, '')::jsonb, '{}'::jsonb)
-           || $4::jsonb
-           || CASE
-                WHEN $5::text IS NOT NULL THEN jsonb_build_object(
-                  'sectionVisibility',
-                  ($6::jsonb || COALESCE(site_config.value_json::jsonb -> 'sectionVisibility', '{}'::jsonb) || $5::jsonb)
-                )
-                ELSE '{}'::jsonb
-              END
-         ) - $7::text[]
+         $3::jsonb
+         || COALESCE(NULLIF(site_config.value_json, '')::jsonb, '{}'::jsonb)
+         || $4::jsonb
+         || CASE
+              WHEN $5::text IS NOT NULL THEN jsonb_build_object(
+                'sectionVisibility',
+                ($6::jsonb || COALESCE(site_config.value_json::jsonb -> 'sectionVisibility', '{}'::jsonb) || $5::jsonb)
+              )
+              ELSE '{}'::jsonb
+            END
        )::text,
        updated_at = $2
      RETURNING value_json`,
@@ -1537,7 +1532,6 @@ export async function updateAboutContentInPg(
       topJson,
       visJson,
       JSON.stringify(defaults.sectionVisibility),
-      unsetKeys,
     ]
   );
 

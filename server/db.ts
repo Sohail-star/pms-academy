@@ -1613,6 +1613,7 @@ export function updateHomepageContentInDb(
     const nextHome: HomepageContent = hydrateHomepageContent({
       ...current,
       ...topPatch,
+      ...(clearHeroImageUrl ? { heroImageUrl: '' } : {}),
       ...(promoBanner
         ? {
             promoBanner: {
@@ -1622,9 +1623,6 @@ export function updateHomepageContentInDb(
           }
         : {}),
     });
-    if (clearHeroImageUrl) {
-      delete nextHome.heroImageUrl;
-    }
     const nowIso = new Date().toISOString();
     db.prepare(
       `INSERT INTO site_config (key, value_json, updated_at)
@@ -1645,6 +1643,7 @@ export function updateAboutContentInDb(
     const nextAbout: AboutContent = hydrateAboutContent({
       ...current,
       ...topPatch,
+      ...(clearShowcaseImageUrl ? { showcaseImageUrl: '' } : {}),
       ...(sectionVisibility
         ? {
             sectionVisibility: {
@@ -1654,9 +1653,6 @@ export function updateAboutContentInDb(
           }
         : {}),
     });
-    if (clearShowcaseImageUrl) {
-      delete nextAbout.showcaseImageUrl;
-    }
     const nowIso = new Date().toISOString();
     db.prepare(
       `INSERT INTO site_config (key, value_json, updated_at)

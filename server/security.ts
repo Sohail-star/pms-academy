@@ -148,14 +148,19 @@ export function clearSessionCookie(req: Request, res: Response): void {
   }
 }
 
-// In-memory sliding-window rate limiter for auth endpoints
-interface RateEntry {
-  timestamps: number[];
-}
-
-const authAttempts = new Map<string, RateEntry>();
+// Sliding-window rate limiter backed by PostgreSQL (production) or SQLite (local/staging)
 const AUTH_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const AUTH_MAX_ATTEMPTS = 10;
+
+async function loadSqliteRateLimitHelpers() {
+  const dbMod = await import('./db.ts');
+  const db = await dbMod.getDatabase();
+  return {
+    check: (key: string, windowMs: number, maxAttempts: number) =>
+      dbMod.checkRateLimitInDb(db, key, windowMs, maxAttempts),
+    reset: (key: string) => dbMod.resetRateLimitInDb(db, key),
+  };
+}
 
 export function getClientIp(req: Request): string {
   const forwarded = req.get('x-forwarded-for');
@@ -168,45 +173,24 @@ export function getClientIp(req: Request): string {
 export async function checkAuthRateLimit(
   ip: string
 ): Promise<{ allowed: boolean; retryAfterSec: number }> {
+  const key = `auth:${ip}`;
   if (isPostgresConfigured()) {
-    return checkRateLimitInPg(`auth:${ip}`, AUTH_WINDOW_MS, AUTH_MAX_ATTEMPTS);
+    return checkRateLimitInPg(key, AUTH_WINDOW_MS, AUTH_MAX_ATTEMPTS);
   }
-
-  const now = Date.now();
-  const cutoff = now - AUTH_WINDOW_MS;
-
-  // Periodic lightweight sweep if map grows
-  if (authAttempts.size > 500) {
-    for (const [key, entry] of authAttempts.entries()) {
-      entry.timestamps = entry.timestamps.filter((t) => t > cutoff);
-      if (entry.timestamps.length === 0) authAttempts.delete(key);
-    }
-  }
-
-  const entry = authAttempts.get(ip) || { timestamps: [] };
-  entry.timestamps = entry.timestamps.filter((t) => t > cutoff);
-
-  if (entry.timestamps.length >= AUTH_MAX_ATTEMPTS) {
-    const oldest = entry.timestamps[0];
-    const retryAfterSec = Math.max(1, Math.ceil((oldest + AUTH_WINDOW_MS - now) / 1000));
-    authAttempts.set(ip, entry);
-    return { allowed: false, retryAfterSec };
-  }
-
-  entry.timestamps.push(now);
-  authAttempts.set(ip, entry);
-  return { allowed: true, retryAfterSec: 0 };
+  const sqlite = await loadSqliteRateLimitHelpers();
+  return sqlite.check(key, AUTH_WINDOW_MS, AUTH_MAX_ATTEMPTS);
 }
 
 export async function resetAuthRateLimit(ip: string): Promise<void> {
+  const key = `auth:${ip}`;
   if (isPostgresConfigured()) {
-    await resetRateLimitInPg(`auth:${ip}`);
+    await resetRateLimitInPg(key);
     return;
   }
-  authAttempts.delete(ip);
+  const sqlite = await loadSqliteRateLimitHelpers();
+  sqlite.reset(key);
 }
 
-const publicSubmissions = new Map<string, RateEntry>();
 const PUBLIC_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
 const PUBLIC_MAX_SUBMISSIONS = 15;
 
@@ -214,34 +198,12 @@ export async function checkPublicRateLimit(
   ip: string,
   bucket: 'admissions' | 'reviews' | 'contact'
 ): Promise<{ allowed: boolean; retryAfterSec: number }> {
-  const key = `${bucket}:${ip}`;
+  const key = `pub:${bucket}:${ip}`;
   if (isPostgresConfigured()) {
-    return checkRateLimitInPg(`pub:${key}`, PUBLIC_WINDOW_MS, PUBLIC_MAX_SUBMISSIONS);
+    return checkRateLimitInPg(key, PUBLIC_WINDOW_MS, PUBLIC_MAX_SUBMISSIONS);
   }
-
-  const now = Date.now();
-  const cutoff = now - PUBLIC_WINDOW_MS;
-
-  if (publicSubmissions.size > 500) {
-    for (const [k, entry] of publicSubmissions.entries()) {
-      entry.timestamps = entry.timestamps.filter((t) => t > cutoff);
-      if (entry.timestamps.length === 0) publicSubmissions.delete(k);
-    }
-  }
-
-  const entry = publicSubmissions.get(key) || { timestamps: [] };
-  entry.timestamps = entry.timestamps.filter((t) => t > cutoff);
-
-  if (entry.timestamps.length >= PUBLIC_MAX_SUBMISSIONS) {
-    const oldest = entry.timestamps[0];
-    const retryAfterSec = Math.max(1, Math.ceil((oldest + PUBLIC_WINDOW_MS - now) / 1000));
-    publicSubmissions.set(key, entry);
-    return { allowed: false, retryAfterSec };
-  }
-
-  entry.timestamps.push(now);
-  publicSubmissions.set(key, entry);
-  return { allowed: true, retryAfterSec: 0 };
+  const sqlite = await loadSqliteRateLimitHelpers();
+  return sqlite.check(key, PUBLIC_WINDOW_MS, PUBLIC_MAX_SUBMISSIONS);
 }
 
 // Verify Origin / Referer and custom X-Requested-With header on state-changing admin routes

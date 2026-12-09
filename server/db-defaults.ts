@@ -163,3 +163,181 @@ export function hydrateMissingFields(raw: Partial<AcademyStoreData>): AcademySto
     },
   };
 }
+
+export function hydrateHomepageContent(raw?: Partial<HomepageContent> | null): HomepageContent {
+  const defaults = createEmptyStoreData().homepageContent;
+  const src = raw || {};
+  return {
+    ...defaults,
+    ...src,
+    promoBanner: {
+      ...defaults.promoBanner,
+      ...(src.promoBanner || {}),
+    },
+    sections:
+      Array.isArray(src.sections) && src.sections.length > 0 ? src.sections : defaults.sections,
+  };
+}
+
+export function hydrateAboutContent(raw?: Partial<AboutContent> | null): AboutContent {
+  const defaults = createEmptyStoreData().aboutContent;
+  const src = raw || {};
+  return {
+    ...defaults,
+    ...src,
+    achievements:
+      Array.isArray(src.achievements) && src.achievements.length > 0
+        ? src.achievements
+        : defaults.achievements,
+    teamMembers: Array.isArray(src.teamMembers) ? src.teamMembers : defaults.teamMembers,
+    pillars:
+      Array.isArray(src.pillars) && src.pillars.length > 0 ? src.pillars : defaults.pillars,
+    sectionVisibility: {
+      ...defaults.sectionVisibility,
+      ...(src.sectionVisibility || {}),
+    },
+  };
+}
+
+export function hydrateSiteSettings(raw?: Partial<SiteSettings> | null): SiteSettings {
+  const defaults = createEmptyStoreData().siteSettings;
+  const src = raw || {};
+  return {
+    ...defaults,
+    ...src,
+    courseCategories:
+      Array.isArray(src.courseCategories) && src.courseCategories.length > 0
+        ? src.courseCategories
+        : defaults.courseCategories,
+    navLinks:
+      Array.isArray(src.navLinks) && src.navLinks.length > 0 ? src.navLinks : defaults.navLinks,
+    footerQuickLinks:
+      Array.isArray(src.footerQuickLinks) && src.footerQuickLinks.length > 0
+        ? src.footerQuickLinks
+        : defaults.footerQuickLinks,
+    controls: {
+      ...defaults.controls,
+      ...(src.controls || {}),
+    },
+  };
+}
+
+export interface PublicAdmissionCreateInput {
+  id: string;
+  fullName: string;
+  fatherName: string;
+  whatsappNumber: string;
+  email: string;
+  city: string;
+  courseId: string;
+  educationQualification: string;
+  preferredTiming: string;
+  studyMode: 'Online' | 'Physical';
+  additionalMessage: string;
+  submittedAt: string;
+}
+
+export type PublicAdmissionCreateResult =
+  | { status: 'created'; record: AdmissionApplication }
+  | { status: 'disabled' }
+  | { status: 'course_unavailable' };
+
+export type PublicReviewCreateResult =
+  | { status: 'created'; record: StudentReview }
+  | { status: 'disabled' };
+
+export type PublicInquiryCreateResult =
+  | { status: 'created'; record: ContactInquiry }
+  | { status: 'disabled' };
+
+export interface CourseUpdatePatch {
+  title?: string;
+  category?: string;
+  shortDescription?: string;
+  fullDescription?: string;
+  duration?: string;
+  fee?: string;
+  level?: Course['level'];
+  schedule?: string;
+  format?: Course['format'];
+  visualTheme?: Course['visualTheme'];
+  imageUrl?: string | null;
+  featured?: boolean;
+  outcomes?: string[];
+  curriculum?: Course['curriculum'];
+  published?: boolean;
+}
+
+export interface AdmissionUpdatePatch {
+  status?: AdmissionApplication['status'];
+  adminNotes?: string;
+}
+
+export interface StoryUpdatePatch {
+  studentName?: string;
+  initials?: string;
+  avatarTone?: SuccessStory['avatarTone'];
+  photoUrl?: string | null;
+  featured?: boolean;
+  courseCompleted?: string;
+  cohort?: string;
+  achievement?: string;
+  currentRole?: string;
+  shortTestimonial?: string;
+  fullStory?: string;
+  beforeAfter?: {
+    before?: string;
+    outcome?: string;
+  };
+  published?: boolean;
+}
+
+export interface ProjectUpdatePatch {
+  title?: string;
+  studentAuthor?: string;
+  category?: StudentProject['category'];
+  description?: string;
+  technologies?: string[];
+  liveUrl?: string;
+  githubUrl?: string | null;
+  screenshotUrl?: string | null;
+  visualScheme?: StudentProject['visualScheme'];
+  highlights?: string[];
+  featured?: boolean;
+  published?: boolean;
+}
+
+export interface ReviewUpdatePatch {
+  studentName?: string;
+  initials?: string;
+  courseName?: string | null;
+  rating?: number;
+  reviewText?: string;
+  reviewDate?: string;
+  status?: StudentReview['status'];
+  featured?: boolean;
+  published?: boolean;
+}
+
+export interface GalleryUpdatePatch {
+  title?: string;
+  category?: GalleryItem['category'];
+  caption?: string;
+  imageUrl?: string;
+  published?: boolean;
+}
+
+export interface InquiryUpdatePatch {
+  status?: ContactInquiry['status'];
+  adminReply?: string | null;
+  repliedAt?: string;
+}
+
+export interface HomepageUpdatePatch extends Partial<HomepageContent> {
+  clearHeroImageUrl?: boolean;
+}
+
+export interface AboutUpdatePatch extends Partial<AboutContent> {
+  clearShowcaseImageUrl?: boolean;
+}
+

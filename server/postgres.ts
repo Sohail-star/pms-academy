@@ -1,4 +1,5 @@
 import { neon, type NeonQueryFunction } from '@neondatabase/serverless';
+import crypto from 'node:crypto';
 import type {
   AboutContent,
   AdmissionApplication,
@@ -15,15 +16,32 @@ import type {
   StudentProject,
   StudentReview,
   SuccessStory,
+  WebsiteControls,
 } from '../src/types/academy.ts';
 import {
+  type AboutUpdatePatch,
   type AcademyStoreData,
   type AdminAuthSnapshot,
   type AdminSessionRecord,
+  type AdmissionUpdatePatch,
+  type CourseUpdatePatch,
   type DeletableEntityTable,
+  type GalleryUpdatePatch,
+  type HomepageUpdatePatch,
+  type InquiryUpdatePatch,
+  type ProjectUpdatePatch,
+  type PublicAdmissionCreateInput,
+  type PublicAdmissionCreateResult,
+  type PublicInquiryCreateResult,
+  type PublicReviewCreateResult,
+  type ReviewUpdatePatch,
+  type StoryUpdatePatch,
   type SuperAdminAccount,
   createEmptyStoreData,
+  hydrateAboutContent,
+  hydrateHomepageContent,
   hydrateMissingFields,
+  hydrateSiteSettings,
 } from './db-defaults.ts';
 import { hashPassword, isValidEmail } from './security.ts';
 
@@ -225,270 +243,137 @@ async function createPgSchema(sql: NeonSqlClient): Promise<void> {
   await sql.transaction((txn) => SCHEMA_STATEMENTS.map((stmt) => txn.query(stmt)));
 }
 
-export async function writeAllToPg(sql: NeonSqlClient, data: AcademyStoreData): Promise<void> {
-  const now = Date.now();
-  const nowIso = new Date(now).toISOString();
-  const validSessions = data.sessions.filter((s) => s && s.tokenHash && s.expiresAt > now);
+function mapPgCourseRow(row: Record<string, unknown>): Course {
+  return {
+    id: String(row.id),
+    slug: String(row.slug),
+    title: String(row.title),
+    category: String(row.category),
+    shortDescription: String(row.short_description),
+    fullDescription: String(row.full_description),
+    duration: String(row.duration),
+    fee: String(row.fee),
+    level: String(row.level) as CourseLevel,
+    schedule: String(row.schedule),
+    format: String(row.format) as Course['format'],
+    visualTheme: String(row.visual_theme) as Course['visualTheme'],
+    ...(row.image_url ? { imageUrl: String(row.image_url) } : {}),
+    featured: Boolean(row.featured),
+    outcomes: parseJsonSafe<string[]>(row.outcomes_json, []),
+    curriculum: parseJsonSafe<Course['curriculum']>(row.curriculum_json, []),
+    published: Boolean(row.published),
+  };
+}
 
-  await sql.transaction((txn) => {
-    const queries = [
-      txn.query(`DELETE FROM courses`),
-      txn.query(`DELETE FROM success_stories`),
-      txn.query(`DELETE FROM student_projects`),
-      txn.query(`DELETE FROM student_reviews`),
-      txn.query(`DELETE FROM admissions`),
-      txn.query(`DELETE FROM gallery_items`),
-      txn.query(`DELETE FROM contact_inquiries`),
-    ];
+function mapPgStoryRow(row: Record<string, unknown>): SuccessStory {
+  return {
+    id: String(row.id),
+    studentName: String(row.student_name),
+    initials: String(row.initials),
+    avatarTone: String(row.avatar_tone) as SuccessStory['avatarTone'],
+    ...(row.photo_url ? { photoUrl: String(row.photo_url) } : {}),
+    featured: Boolean(row.featured),
+    courseCompleted: String(row.course_completed),
+    cohort: String(row.cohort),
+    achievement: String(row.achievement),
+    currentRole: String(row.current_role),
+    shortTestimonial: String(row.short_testimonial),
+    fullStory: String(row.full_story),
+    beforeAfter: {
+      before: String(row.before_text),
+      outcome: String(row.outcome_text),
+    },
+    published: Boolean(row.published),
+  };
+}
 
-    if (data.adminUser) {
-      queries.push(
-        txn.query(
-          `INSERT INTO admin_users (id, email, password_hash, created_at, updated_at)
-           SELECT $1, $2, $3, $4, $5
-           WHERE NOT EXISTS (SELECT 1 FROM admin_users)
-           ON CONFLICT (id) DO NOTHING`,
-          [
-            data.adminUser.id,
-            data.adminUser.email,
-            data.adminUser.passwordHash,
-            data.adminUser.createdAt,
-            data.adminUser.updatedAt,
-          ]
-        )
-      );
+function mapPgProjectRow(row: Record<string, unknown>): StudentProject {
+  return {
+    id: String(row.id),
+    title: String(row.title),
+    studentAuthor: String(row.student_author),
+    category: String(row.category) as ProjectCategory,
+    description: String(row.description),
+    technologies: parseJsonSafe<string[]>(row.technologies_json, []),
+    liveUrl: String(row.live_url),
+    ...(row.github_url ? { githubUrl: String(row.github_url) } : {}),
+    ...(row.screenshot_url ? { screenshotUrl: String(row.screenshot_url) } : {}),
+    visualScheme: String(row.visual_scheme) as StudentProject['visualScheme'],
+    highlights: parseJsonSafe<string[]>(row.highlights_json, []),
+    featured: Boolean(row.featured),
+    published: Boolean(row.published),
+  };
+}
 
-      for (const session of validSessions) {
-        if (session.adminId === data.adminUser.id) {
-          queries.push(
-            txn.query(
-              `INSERT INTO admin_sessions (token_hash, admin_id, created_at, expires_at)
-               SELECT $1, $2, $3, $4
-               WHERE EXISTS (SELECT 1 FROM admin_users WHERE id = $2)
-               ON CONFLICT (token_hash) DO NOTHING`,
-              [session.tokenHash, session.adminId, session.createdAt, session.expiresAt]
-            )
-          );
-        }
-      }
-    }
+function mapPgReviewRow(row: Record<string, unknown>): StudentReview {
+  return {
+    id: String(row.id),
+    studentName: String(row.student_name),
+    initials: String(row.initials),
+    ...(row.course_name ? { courseName: String(row.course_name) } : {}),
+    rating: Number(row.rating),
+    reviewText: String(row.review_text),
+    reviewDate: String(row.review_date),
+    status: String(row.status) as ReviewModerationStatus,
+    featured: Boolean(row.featured),
+    published: Boolean(row.published),
+  };
+}
 
-    for (let idx = 0; idx < data.courses.length; idx++) {
-      const c = data.courses[idx];
-      queries.push(
-        txn.query(
-          `INSERT INTO courses (
-            id, sort_order, slug, title, category, short_description, full_description,
-            duration, fee, level, schedule, format, visual_theme, image_url, featured,
-            outcomes_json, curriculum_json, published
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
-          [
-            c.id,
-            idx,
-            c.slug,
-            c.title,
-            c.category,
-            c.shortDescription,
-            c.fullDescription,
-            c.duration,
-            c.fee,
-            c.level,
-            c.schedule,
-            c.format,
-            c.visualTheme,
-            c.imageUrl ?? null,
-            Boolean(c.featured),
-            JSON.stringify(c.outcomes ?? []),
-            JSON.stringify(c.curriculum ?? []),
-            Boolean(c.published),
-          ]
-        )
-      );
-    }
+function mapPgAdmissionRow(row: Record<string, unknown>): AdmissionApplication {
+  return {
+    id: String(row.id),
+    referenceCode: String(row.reference_code),
+    fullName: String(row.full_name),
+    fatherName: String(row.father_name),
+    whatsappNumber: String(row.whatsapp_number),
+    email: String(row.email),
+    city: String(row.city),
+    courseId: String(row.course_id),
+    courseTitle: String(row.course_title),
+    educationQualification: String(row.education_qualification),
+    preferredTiming: String(row.preferred_timing),
+    studyMode: String(row.study_mode) as 'Online' | 'Physical',
+    additionalMessage: String(row.additional_message),
+    submittedAt: String(row.submitted_at),
+    status: String(row.status) as AdmissionStatus,
+    ...(row.admin_notes ? { adminNotes: String(row.admin_notes) } : {}),
+  };
+}
 
-    for (let idx = 0; idx < data.stories.length; idx++) {
-      const s = data.stories[idx];
-      queries.push(
-        txn.query(
-          `INSERT INTO success_stories (
-            id, sort_order, student_name, initials, avatar_tone, photo_url, featured,
-            course_completed, cohort, achievement, "current_role", short_testimonial,
-            full_story, before_text, outcome_text, published
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
-          [
-            s.id,
-            idx,
-            s.studentName,
-            s.initials,
-            s.avatarTone,
-            s.photoUrl ?? null,
-            Boolean(s.featured),
-            s.courseCompleted,
-            s.cohort,
-            s.achievement,
-            s.currentRole,
-            s.shortTestimonial,
-            s.fullStory,
-            s.beforeAfter?.before ?? '',
-            s.beforeAfter?.outcome ?? '',
-            Boolean(s.published),
-          ]
-        )
-      );
-    }
+function mapPgGalleryRow(row: Record<string, unknown>): GalleryItem {
+  return {
+    id: String(row.id),
+    title: String(row.title),
+    category: String(row.category) as GalleryCategory,
+    caption: String(row.caption),
+    imageUrl: String(row.image_url),
+    createdAt: String(row.created_at),
+    published: Boolean(row.published),
+  };
+}
 
-    for (let idx = 0; idx < data.projects.length; idx++) {
-      const p = data.projects[idx];
-      queries.push(
-        txn.query(
-          `INSERT INTO student_projects (
-            id, sort_order, title, student_author, category, description, technologies_json,
-            live_url, github_url, screenshot_url, visual_scheme, highlights_json, featured, published
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
-          [
-            p.id,
-            idx,
-            p.title,
-            p.studentAuthor,
-            p.category,
-            p.description,
-            JSON.stringify(p.technologies ?? []),
-            p.liveUrl,
-            p.githubUrl ?? null,
-            p.screenshotUrl ?? null,
-            p.visualScheme,
-            JSON.stringify(p.highlights ?? []),
-            Boolean(p.featured),
-            Boolean(p.published),
-          ]
-        )
-      );
-    }
+function mapPgInquiryRow(row: Record<string, unknown>): ContactInquiry {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    email: String(row.email),
+    subject: String(row.subject),
+    message: String(row.message),
+    submittedAt: String(row.submitted_at),
+    status: String(row.status) as 'New' | 'Reviewed',
+    ...(row.admin_reply ? { adminReply: String(row.admin_reply) } : {}),
+    ...(row.replied_at ? { repliedAt: String(row.replied_at) } : {}),
+  };
+}
 
-    for (let idx = 0; idx < data.reviews.length; idx++) {
-      const r = data.reviews[idx];
-      queries.push(
-        txn.query(
-          `INSERT INTO student_reviews (
-            id, sort_order, student_name, initials, course_name, rating, review_text,
-            review_date, status, featured, published
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-          [
-            r.id,
-            idx,
-            r.studentName,
-            r.initials,
-            r.courseName ?? null,
-            r.rating,
-            r.reviewText,
-            r.reviewDate,
-            r.status,
-            Boolean(r.featured),
-            Boolean(r.published),
-          ]
-        )
-      );
-    }
-
-    for (let idx = 0; idx < data.admissions.length; idx++) {
-      const a = data.admissions[idx];
-      queries.push(
-        txn.query(
-          `INSERT INTO admissions (
-            id, sort_order, reference_code, full_name, father_name, whatsapp_number, email,
-            city, course_id, course_title, education_qualification, preferred_timing,
-            study_mode, additional_message, submitted_at, status, admin_notes
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
-          [
-            a.id,
-            idx,
-            a.referenceCode,
-            a.fullName,
-            a.fatherName,
-            a.whatsappNumber,
-            a.email,
-            a.city,
-            a.courseId,
-            a.courseTitle,
-            a.educationQualification,
-            a.preferredTiming,
-            a.studyMode,
-            a.additionalMessage,
-            a.submittedAt,
-            a.status,
-            a.adminNotes ?? null,
-          ]
-        )
-      );
-    }
-
-    for (let idx = 0; idx < data.gallery.length; idx++) {
-      const g = data.gallery[idx];
-      queries.push(
-        txn.query(
-          `INSERT INTO gallery_items (
-            id, sort_order, title, category, caption, image_url, created_at, published
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-          [g.id, idx, g.title, g.category, g.caption, g.imageUrl, g.createdAt, Boolean(g.published)]
-        )
-      );
-    }
-
-    for (let idx = 0; idx < data.contactInquiries.length; idx++) {
-      const inq = data.contactInquiries[idx];
-      queries.push(
-        txn.query(
-          `INSERT INTO contact_inquiries (
-            id, sort_order, name, email, subject, message, submitted_at, status, admin_reply, replied_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-          [
-            inq.id,
-            idx,
-            inq.name,
-            inq.email,
-            inq.subject,
-            inq.message,
-            inq.submittedAt,
-            inq.status,
-            inq.adminReply ?? null,
-            inq.repliedAt ?? null,
-          ]
-        )
-      );
-    }
-
-    const configEntries: Array<[string, string]> = [
-      ['homepageContent', JSON.stringify(data.homepageContent)],
-      ['aboutContent', JSON.stringify(data.aboutContent)],
-      ['siteSettings', JSON.stringify(data.siteSettings)],
-      ['websiteControls', JSON.stringify(data.siteSettings.controls)],
-      ['seed_completed', 'true'],
-      ['demo_seed_disabled', 'true'],
-    ];
-
-    for (const [key, val] of configEntries) {
-      queries.push(
-        txn.query(
-          `INSERT INTO site_config (key, value_json, updated_at)
-           VALUES ($1, $2, $3)
-           ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at`,
-          [key, val, nowIso]
-        )
-      );
-    }
-
-    queries.push(
-      txn.query(
-        `INSERT INTO site_config (key, value_json, updated_at)
-         SELECT $1, $2, $3
-         WHERE EXISTS (SELECT 1 FROM admin_users)
-         ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at`,
-        ['super_admin_initialized', 'true', nowIso]
-      )
-    );
-
-    return queries;
-  });
+function isPgUniqueViolation(err: unknown, constraintHint?: string): boolean {
+  const pgErr = err as { code?: string; constraint?: string; message?: string } | null;
+  if (!pgErr || pgErr.code !== '23505') return false;
+  if (!constraintHint) return true;
+  const constraint = String(pgErr.constraint || '').toLowerCase();
+  const message = String(pgErr.message || '').toLowerCase();
+  return constraint.includes(constraintHint.toLowerCase()) || message.includes(constraintHint.toLowerCase());
 }
 
 export async function readAllFromPg(sql: NeonSqlClient): Promise<AcademyStoreData> {
@@ -545,115 +430,17 @@ export async function readAllFromPg(sql: NeonSqlClient): Promise<AcademyStoreDat
     expiresAt: Number(row.expires_at),
   }));
 
-  const courses: Course[] = courseRes.rows.map((row) => ({
-    id: String(row.id),
-    slug: String(row.slug),
-    title: String(row.title),
-    category: String(row.category),
-    shortDescription: String(row.short_description),
-    fullDescription: String(row.full_description),
-    duration: String(row.duration),
-    fee: String(row.fee),
-    level: String(row.level) as CourseLevel,
-    schedule: String(row.schedule),
-    format: String(row.format) as Course['format'],
-    visualTheme: String(row.visual_theme) as Course['visualTheme'],
-    ...(row.image_url ? { imageUrl: String(row.image_url) } : {}),
-    featured: Boolean(row.featured),
-    outcomes: parseJsonSafe<string[]>(row.outcomes_json, []),
-    curriculum: parseJsonSafe<Course['curriculum']>(row.curriculum_json, []),
-    published: Boolean(row.published),
-  }));
-
-  const stories: SuccessStory[] = storyRes.rows.map((row) => ({
-    id: String(row.id),
-    studentName: String(row.student_name),
-    initials: String(row.initials),
-    avatarTone: String(row.avatar_tone) as SuccessStory['avatarTone'],
-    ...(row.photo_url ? { photoUrl: String(row.photo_url) } : {}),
-    featured: Boolean(row.featured),
-    courseCompleted: String(row.course_completed),
-    cohort: String(row.cohort),
-    achievement: String(row.achievement),
-    currentRole: String(row.current_role),
-    shortTestimonial: String(row.short_testimonial),
-    fullStory: String(row.full_story),
-    beforeAfter: {
-      before: String(row.before_text),
-      outcome: String(row.outcome_text),
-    },
-    published: Boolean(row.published),
-  }));
-
-  const projects: StudentProject[] = projectRes.rows.map((row) => ({
-    id: String(row.id),
-    title: String(row.title),
-    studentAuthor: String(row.student_author),
-    category: String(row.category) as ProjectCategory,
-    description: String(row.description),
-    technologies: parseJsonSafe<string[]>(row.technologies_json, []),
-    liveUrl: String(row.live_url),
-    ...(row.github_url ? { githubUrl: String(row.github_url) } : {}),
-    ...(row.screenshot_url ? { screenshotUrl: String(row.screenshot_url) } : {}),
-    visualScheme: String(row.visual_scheme) as StudentProject['visualScheme'],
-    highlights: parseJsonSafe<string[]>(row.highlights_json, []),
-    featured: Boolean(row.featured),
-    published: Boolean(row.published),
-  }));
-
-  const reviews: StudentReview[] = reviewRes.rows.map((row) => ({
-    id: String(row.id),
-    studentName: String(row.student_name),
-    initials: String(row.initials),
-    ...(row.course_name ? { courseName: String(row.course_name) } : {}),
-    rating: Number(row.rating),
-    reviewText: String(row.review_text),
-    reviewDate: String(row.review_date),
-    status: String(row.status) as ReviewModerationStatus,
-    featured: Boolean(row.featured),
-    published: Boolean(row.published),
-  }));
-
-  const admissions: AdmissionApplication[] = admissionRes.rows.map((row) => ({
-    id: String(row.id),
-    referenceCode: String(row.reference_code),
-    fullName: String(row.full_name),
-    fatherName: String(row.father_name),
-    whatsappNumber: String(row.whatsapp_number),
-    email: String(row.email),
-    city: String(row.city),
-    courseId: String(row.course_id),
-    courseTitle: String(row.course_title),
-    educationQualification: String(row.education_qualification),
-    preferredTiming: String(row.preferred_timing),
-    studyMode: String(row.study_mode) as 'Online' | 'Physical',
-    additionalMessage: String(row.additional_message),
-    submittedAt: String(row.submitted_at),
-    status: String(row.status) as AdmissionStatus,
-    ...(row.admin_notes ? { adminNotes: String(row.admin_notes) } : {}),
-  }));
-
-  const gallery: GalleryItem[] = galleryRes.rows.map((row) => ({
-    id: String(row.id),
-    title: String(row.title),
-    category: String(row.category) as GalleryCategory,
-    caption: String(row.caption),
-    imageUrl: String(row.image_url),
-    createdAt: String(row.created_at),
-    published: Boolean(row.published),
-  }));
-
-  const contactInquiries: ContactInquiry[] = inquiryRes.rows.map((row) => ({
-    id: String(row.id),
-    name: String(row.name),
-    email: String(row.email),
-    subject: String(row.subject),
-    message: String(row.message),
-    submittedAt: String(row.submitted_at),
-    status: String(row.status) as 'New' | 'Reviewed',
-    ...(row.admin_reply ? { adminReply: String(row.admin_reply) } : {}),
-    ...(row.replied_at ? { repliedAt: String(row.replied_at) } : {}),
-  }));
+  const courses: Course[] = courseRes.rows.map((row) => mapPgCourseRow(row as Record<string, unknown>));
+  const stories: SuccessStory[] = storyRes.rows.map((row) => mapPgStoryRow(row as Record<string, unknown>));
+  const projects: StudentProject[] = projectRes.rows.map((row) => mapPgProjectRow(row as Record<string, unknown>));
+  const reviews: StudentReview[] = reviewRes.rows.map((row) => mapPgReviewRow(row as Record<string, unknown>));
+  const admissions: AdmissionApplication[] = admissionRes.rows.map((row) =>
+    mapPgAdmissionRow(row as Record<string, unknown>)
+  );
+  const gallery: GalleryItem[] = galleryRes.rows.map((row) => mapPgGalleryRow(row as Record<string, unknown>));
+  const contactInquiries: ContactInquiry[] = inquiryRes.rows.map((row) =>
+    mapPgInquiryRow(row as Record<string, unknown>)
+  );
 
   const configMap = new Map(
     (configRes.rows as Array<{ key: string; value_json: string }>).map((r) => [r.key, r.value_json])
@@ -918,6 +705,961 @@ export async function updateAdminPasswordInPg(
   return results[0].rows.length > 0;
 }
 
+export async function readSiteSettingsFromPg(sql: NeonSqlClient): Promise<SiteSettings> {
+  const res = await sql.query(`SELECT value_json FROM site_config WHERE key = 'siteSettings' LIMIT 1`);
+  const raw = (res.rows[0] as { value_json?: unknown } | undefined)?.value_json;
+  const parsed = raw ? parseJsonSafe<Partial<SiteSettings>>(raw, {}) : {};
+  return hydrateSiteSettings(parsed);
+}
+
+export async function readHomepageContentFromPg(sql: NeonSqlClient): Promise<HomepageContent> {
+  const res = await sql.query(`SELECT value_json FROM site_config WHERE key = 'homepageContent' LIMIT 1`);
+  const raw = (res.rows[0] as { value_json?: unknown } | undefined)?.value_json;
+  const parsed = raw ? parseJsonSafe<Partial<HomepageContent>>(raw, {}) : {};
+  return hydrateHomepageContent(parsed);
+}
+
+export async function readAboutContentFromPg(sql: NeonSqlClient): Promise<AboutContent> {
+  const res = await sql.query(`SELECT value_json FROM site_config WHERE key = 'aboutContent' LIMIT 1`);
+  const raw = (res.rows[0] as { value_json?: unknown } | undefined)?.value_json;
+  const parsed = raw ? parseJsonSafe<Partial<AboutContent>>(raw, {}) : {};
+  return hydrateAboutContent(parsed);
+}
+
+export async function readCoursesFromPg(sql: NeonSqlClient): Promise<Course[]> {
+  const res = await sql.query(`SELECT * FROM courses ORDER BY sort_order ASC`);
+  return res.rows.map((row) => mapPgCourseRow(row as Record<string, unknown>));
+}
+
+export async function readCourseByIdFromPg(sql: NeonSqlClient, id: string): Promise<Course | null> {
+  const res = await sql.query(`SELECT * FROM courses WHERE id = $1 LIMIT 1`, [id]);
+  if (res.rows.length === 0) return null;
+  return mapPgCourseRow(res.rows[0] as Record<string, unknown>);
+}
+
+export async function readCourseBySlugOrIdFromPg(
+  sql: NeonSqlClient,
+  slugOrId: string
+): Promise<Course | null> {
+  const res = await sql.query(
+    `SELECT * FROM courses WHERE published = TRUE AND (slug = $1 OR id = $1) LIMIT 1`,
+    [slugOrId]
+  );
+  if (res.rows.length === 0) return null;
+  return mapPgCourseRow(res.rows[0] as Record<string, unknown>);
+}
+
+export async function readStoriesFromPg(sql: NeonSqlClient): Promise<SuccessStory[]> {
+  const res = await sql.query(`SELECT * FROM success_stories ORDER BY sort_order ASC`);
+  return res.rows.map((row) => mapPgStoryRow(row as Record<string, unknown>));
+}
+
+export async function readStoryByIdFromPg(sql: NeonSqlClient, id: string): Promise<SuccessStory | null> {
+  const res = await sql.query(`SELECT * FROM success_stories WHERE id = $1 LIMIT 1`, [id]);
+  if (res.rows.length === 0) return null;
+  return mapPgStoryRow(res.rows[0] as Record<string, unknown>);
+}
+
+export async function readProjectsFromPg(sql: NeonSqlClient): Promise<StudentProject[]> {
+  const res = await sql.query(`SELECT * FROM student_projects ORDER BY sort_order ASC`);
+  return res.rows.map((row) => mapPgProjectRow(row as Record<string, unknown>));
+}
+
+export async function readProjectByIdFromPg(sql: NeonSqlClient, id: string): Promise<StudentProject | null> {
+  const res = await sql.query(`SELECT * FROM student_projects WHERE id = $1 LIMIT 1`, [id]);
+  if (res.rows.length === 0) return null;
+  return mapPgProjectRow(res.rows[0] as Record<string, unknown>);
+}
+
+export async function readReviewsFromPg(sql: NeonSqlClient): Promise<StudentReview[]> {
+  const res = await sql.query(`SELECT * FROM student_reviews ORDER BY sort_order ASC`);
+  return res.rows.map((row) => mapPgReviewRow(row as Record<string, unknown>));
+}
+
+export async function readGalleryFromPg(sql: NeonSqlClient): Promise<GalleryItem[]> {
+  const res = await sql.query(`SELECT * FROM gallery_items ORDER BY sort_order ASC`);
+  return res.rows.map((row) => mapPgGalleryRow(row as Record<string, unknown>));
+}
+
+export async function readGalleryItemByIdFromPg(sql: NeonSqlClient, id: string): Promise<GalleryItem | null> {
+  const res = await sql.query(`SELECT * FROM gallery_items WHERE id = $1 LIMIT 1`, [id]);
+  if (res.rows.length === 0) return null;
+  return mapPgGalleryRow(res.rows[0] as Record<string, unknown>);
+}
+
+export async function readAdmissionsFromPg(sql: NeonSqlClient): Promise<AdmissionApplication[]> {
+  const res = await sql.query(`SELECT * FROM admissions ORDER BY sort_order ASC`);
+  return res.rows.map((row) => mapPgAdmissionRow(row as Record<string, unknown>));
+}
+
+export async function readAdmissionByIdFromPg(
+  sql: NeonSqlClient,
+  id: string
+): Promise<AdmissionApplication | null> {
+  const res = await sql.query(`SELECT * FROM admissions WHERE id = $1 LIMIT 1`, [id]);
+  if (res.rows.length === 0) return null;
+  return mapPgAdmissionRow(res.rows[0] as Record<string, unknown>);
+}
+
+export async function readInquiriesFromPg(sql: NeonSqlClient): Promise<ContactInquiry[]> {
+  const res = await sql.query(`SELECT * FROM contact_inquiries ORDER BY sort_order ASC`);
+  return res.rows.map((row) => mapPgInquiryRow(row as Record<string, unknown>));
+}
+
+export async function readInquiryByIdFromPg(sql: NeonSqlClient, id: string): Promise<ContactInquiry | null> {
+  const res = await sql.query(`SELECT * FROM contact_inquiries WHERE id = $1 LIMIT 1`, [id]);
+  if (res.rows.length === 0) return null;
+  return mapPgInquiryRow(res.rows[0] as Record<string, unknown>);
+}
+
+async function ensureCourseCategoryInPg(sql: NeonSqlClient, category: string): Promise<void> {
+  const trimmed = category.trim();
+  if (!trimmed) return;
+  const nowIso = new Date().toISOString();
+  await sql.query(
+    `UPDATE site_config
+     SET value_json = jsonb_set(
+       value_json::jsonb,
+       '{courseCategories}',
+       COALESCE(value_json::jsonb -> 'courseCategories', '[]'::jsonb) || to_jsonb($1::text),
+       true
+     )::text,
+     updated_at = $2
+     WHERE key = 'siteSettings'
+       AND NOT COALESCE((value_json::jsonb -> 'courseCategories') @> to_jsonb(ARRAY[$1]::text[]), FALSE)`,
+    [trimmed, nowIso]
+  );
+}
+
+function generateCandidateAdmissionCode(attempt: number): string {
+  const year = new Date().getFullYear();
+  if (attempt < 6) {
+    return `PMS-${year}-${crypto.randomInt(1050, 10000)}`;
+  }
+  return `PMS-${year}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+}
+
+export async function createPublicAdmissionInPg(
+  sql: NeonSqlClient,
+  input: PublicAdmissionCreateInput
+): Promise<PublicAdmissionCreateResult> {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const referenceCode = generateCandidateAdmissionCode(attempt);
+    try {
+      const res = await sql.query(
+        `INSERT INTO admissions (
+          id, sort_order, reference_code, full_name, father_name, whatsapp_number, email,
+          city, course_id, course_title, education_qualification, preferred_timing,
+          study_mode, additional_message, submitted_at, status, admin_notes
+        )
+        SELECT
+          $1,
+          COALESCE((SELECT MIN(sort_order) - 1 FROM admissions), 0),
+          $2, $3, $4, $5, $6, $7, c.id, c.title, $9, $10, $11, $12, $13, 'Pending Review', NULL
+        FROM courses c
+        WHERE c.id = $8
+          AND c.published = TRUE
+          AND COALESCE(
+            (SELECT (value_json::jsonb ->> 'admissionsOpen')::boolean FROM site_config WHERE key = 'siteSettings'),
+            TRUE
+          ) = TRUE
+          AND COALESCE(
+            (SELECT (value_json::jsonb -> 'controls' ->> 'showAdmissionForm')::boolean FROM site_config WHERE key = 'siteSettings'),
+            TRUE
+          ) = TRUE
+        RETURNING *`,
+        [
+          input.id,
+          referenceCode,
+          input.fullName,
+          input.fatherName,
+          input.whatsappNumber,
+          input.email,
+          input.city,
+          input.courseId,
+          input.educationQualification,
+          input.preferredTiming,
+          input.studyMode,
+          input.additionalMessage,
+          input.submittedAt,
+        ]
+      );
+
+      if (res.rows.length > 0) {
+        return {
+          status: 'created',
+          record: mapPgAdmissionRow(res.rows[0] as Record<string, unknown>),
+        };
+      }
+
+      const settings = await readSiteSettingsFromPg(sql);
+      if (!settings.controls.showAdmissionForm || !settings.admissionsOpen) {
+        return { status: 'disabled' };
+      }
+      return { status: 'course_unavailable' };
+    } catch (err) {
+      if (isPgUniqueViolation(err, 'reference_code') && attempt < 7) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error('Failed to generate unique admission reference code.');
+}
+
+export async function createPublicReviewInPg(
+  sql: NeonSqlClient,
+  record: StudentReview
+): Promise<PublicReviewCreateResult> {
+  const res = await sql.query(
+    `INSERT INTO student_reviews (
+      id, sort_order, student_name, initials, course_name, rating, review_text,
+      review_date, status, featured, published
+    )
+    SELECT
+      $1,
+      COALESCE((SELECT MIN(sort_order) - 1 FROM student_reviews), 0),
+      $2, $3, $4, $5, $6, $7, $8, $9, $10
+    WHERE COALESCE(
+      (SELECT (value_json::jsonb ->> 'allowReviewSubmissions')::boolean FROM site_config WHERE key = 'siteSettings'),
+      TRUE
+    ) = TRUE
+    AND COALESCE(
+      (SELECT (value_json::jsonb -> 'controls' ->> 'showReviewsSection')::boolean FROM site_config WHERE key = 'siteSettings'),
+      TRUE
+    ) = TRUE
+    RETURNING *`,
+    [
+      record.id,
+      record.studentName,
+      record.initials,
+      record.courseName ?? null,
+      record.rating,
+      record.reviewText,
+      record.reviewDate,
+      record.status,
+      Boolean(record.featured),
+      Boolean(record.published),
+    ]
+  );
+
+  if (res.rows.length === 0) {
+    return { status: 'disabled' };
+  }
+  return {
+    status: 'created',
+    record: mapPgReviewRow(res.rows[0] as Record<string, unknown>),
+  };
+}
+
+export async function createPublicInquiryInPg(
+  sql: NeonSqlClient,
+  record: ContactInquiry
+): Promise<PublicInquiryCreateResult> {
+  const res = await sql.query(
+    `INSERT INTO contact_inquiries (
+      id, sort_order, name, email, subject, message, submitted_at, status, admin_reply, replied_at
+    )
+    SELECT
+      $1,
+      COALESCE((SELECT MIN(sort_order) - 1 FROM contact_inquiries), 0),
+      $2, $3, $4, $5, $6, $7, $8, $9
+    WHERE COALESCE(
+      (SELECT (value_json::jsonb ->> 'allowContactSubmissions')::boolean FROM site_config WHERE key = 'siteSettings'),
+      TRUE
+    ) = TRUE
+    AND COALESCE(
+      (SELECT (value_json::jsonb -> 'controls' ->> 'showContactSection')::boolean FROM site_config WHERE key = 'siteSettings'),
+      TRUE
+    ) = TRUE
+    RETURNING *`,
+    [
+      record.id,
+      record.name,
+      record.email,
+      record.subject,
+      record.message,
+      record.submittedAt,
+      record.status,
+      record.adminReply ?? null,
+      record.repliedAt ?? null,
+    ]
+  );
+
+  if (res.rows.length === 0) {
+    return { status: 'disabled' };
+  }
+  return {
+    status: 'created',
+    record: mapPgInquiryRow(res.rows[0] as Record<string, unknown>),
+  };
+}
+
+export async function createCourseInPg(
+  sql: NeonSqlClient,
+  course: Omit<Course, 'slug'>,
+  slugPrefix: string
+): Promise<Course> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const slug = `${slugPrefix}-${crypto.randomUUID().slice(0, 4)}`;
+    try {
+      const res = await sql.query(
+        `INSERT INTO courses (
+          id, sort_order, slug, title, category, short_description, full_description,
+          duration, fee, level, schedule, format, visual_theme, image_url, featured,
+          outcomes_json, curriculum_json, published
+        ) VALUES (
+          $1,
+          COALESCE((SELECT MIN(sort_order) - 1 FROM courses), 0),
+          $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17
+        ) RETURNING *`,
+        [
+          course.id,
+          slug,
+          course.title,
+          course.category,
+          course.shortDescription,
+          course.fullDescription,
+          course.duration,
+          course.fee,
+          course.level,
+          course.schedule,
+          course.format,
+          course.visualTheme,
+          course.imageUrl ?? null,
+          Boolean(course.featured),
+          JSON.stringify(course.outcomes ?? []),
+          JSON.stringify(course.curriculum ?? []),
+          Boolean(course.published),
+        ]
+      );
+      await ensureCourseCategoryInPg(sql, course.category);
+      return mapPgCourseRow(res.rows[0] as Record<string, unknown>);
+    } catch (err) {
+      if (isPgUniqueViolation(err, 'slug') && attempt < 4) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error('Failed to create course with unique slug.');
+}
+
+export async function updateCourseInPg(
+  sql: NeonSqlClient,
+  id: string,
+  patch: CourseUpdatePatch
+): Promise<Course | null> {
+  const assignments: string[] = [];
+  const params: unknown[] = [id];
+  const push = (col: string, val: unknown) => {
+    params.push(val);
+    assignments.push(`${col} = $${params.length}`);
+  };
+
+  if (patch.title !== undefined) push('title', patch.title);
+  if (patch.category !== undefined) push('category', patch.category);
+  if (patch.shortDescription !== undefined) push('short_description', patch.shortDescription);
+  if (patch.fullDescription !== undefined) push('full_description', patch.fullDescription);
+  if (patch.duration !== undefined) push('duration', patch.duration);
+  if (patch.fee !== undefined) push('fee', patch.fee);
+  if (patch.level !== undefined) push('level', patch.level);
+  if (patch.schedule !== undefined) push('schedule', patch.schedule);
+  if (patch.format !== undefined) push('format', patch.format);
+  if (patch.visualTheme !== undefined) push('visual_theme', patch.visualTheme);
+  if (patch.imageUrl !== undefined) push('image_url', patch.imageUrl);
+  if (patch.featured !== undefined) push('featured', Boolean(patch.featured));
+  if (patch.outcomes !== undefined) push('outcomes_json', JSON.stringify(patch.outcomes));
+  if (patch.curriculum !== undefined) push('curriculum_json', JSON.stringify(patch.curriculum));
+  if (patch.published !== undefined) push('published', Boolean(patch.published));
+
+  if (assignments.length === 0) {
+    return readCourseByIdFromPg(sql, id);
+  }
+
+  const res = await sql.query(
+    `UPDATE courses SET ${assignments.join(', ')} WHERE id = $1 RETURNING *`,
+    params
+  );
+  if (res.rows.length === 0) return null;
+
+  if (patch.category) {
+    await ensureCourseCategoryInPg(sql, patch.category);
+  }
+  return mapPgCourseRow(res.rows[0] as Record<string, unknown>);
+}
+
+export async function updateAdmissionInPg(
+  sql: NeonSqlClient,
+  id: string,
+  patch: AdmissionUpdatePatch
+): Promise<AdmissionApplication | null> {
+  const assignments: string[] = [];
+  const params: unknown[] = [id];
+  const push = (col: string, val: unknown) => {
+    params.push(val);
+    assignments.push(`${col} = $${params.length}`);
+  };
+
+  if (patch.status !== undefined) push('status', patch.status);
+  if (patch.adminNotes !== undefined) push('admin_notes', patch.adminNotes);
+
+  if (assignments.length === 0) {
+    return readAdmissionByIdFromPg(sql, id);
+  }
+
+  const res = await sql.query(
+    `UPDATE admissions SET ${assignments.join(', ')} WHERE id = $1 RETURNING *`,
+    params
+  );
+  if (res.rows.length === 0) return null;
+  return mapPgAdmissionRow(res.rows[0] as Record<string, unknown>);
+}
+
+export async function createStoryInPg(sql: NeonSqlClient, story: SuccessStory): Promise<SuccessStory> {
+  const res = await sql.query(
+    `INSERT INTO success_stories (
+      id, sort_order, student_name, initials, avatar_tone, photo_url, featured,
+      course_completed, cohort, achievement, "current_role", short_testimonial,
+      full_story, before_text, outcome_text, published
+    ) VALUES (
+      $1,
+      COALESCE((SELECT MIN(sort_order) - 1 FROM success_stories), 0),
+      $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
+    ) RETURNING *`,
+    [
+      story.id,
+      story.studentName,
+      story.initials,
+      story.avatarTone,
+      story.photoUrl ?? null,
+      Boolean(story.featured),
+      story.courseCompleted,
+      story.cohort,
+      story.achievement,
+      story.currentRole,
+      story.shortTestimonial,
+      story.fullStory,
+      story.beforeAfter?.before ?? '',
+      story.beforeAfter?.outcome ?? '',
+      Boolean(story.published),
+    ]
+  );
+  return mapPgStoryRow(res.rows[0] as Record<string, unknown>);
+}
+
+export async function updateStoryInPg(
+  sql: NeonSqlClient,
+  id: string,
+  patch: StoryUpdatePatch
+): Promise<SuccessStory | null> {
+  const assignments: string[] = [];
+  const params: unknown[] = [id];
+  const push = (col: string, val: unknown) => {
+    params.push(val);
+    assignments.push(`${col} = $${params.length}`);
+  };
+
+  if (patch.studentName !== undefined) push('student_name', patch.studentName);
+  if (patch.initials !== undefined) push('initials', patch.initials);
+  if (patch.avatarTone !== undefined) push('avatar_tone', patch.avatarTone);
+  if (patch.photoUrl !== undefined) push('photo_url', patch.photoUrl);
+  if (patch.featured !== undefined) push('featured', Boolean(patch.featured));
+  if (patch.courseCompleted !== undefined) push('course_completed', patch.courseCompleted);
+  if (patch.cohort !== undefined) push('cohort', patch.cohort);
+  if (patch.currentRole !== undefined) push('"current_role"', patch.currentRole);
+  if (patch.achievement !== undefined) push('achievement', patch.achievement);
+  if (patch.shortTestimonial !== undefined) push('short_testimonial', patch.shortTestimonial);
+  if (patch.fullStory !== undefined) push('full_story', patch.fullStory);
+  if (patch.beforeAfter?.before) push('before_text', patch.beforeAfter.before);
+  if (patch.beforeAfter?.outcome) push('outcome_text', patch.beforeAfter.outcome);
+  if (patch.published !== undefined) push('published', Boolean(patch.published));
+
+  if (assignments.length === 0) {
+    return readStoryByIdFromPg(sql, id);
+  }
+
+  const res = await sql.query(
+    `UPDATE success_stories SET ${assignments.join(', ')} WHERE id = $1 RETURNING *`,
+    params
+  );
+  if (res.rows.length === 0) return null;
+  return mapPgStoryRow(res.rows[0] as Record<string, unknown>);
+}
+
+export async function createProjectInPg(
+  sql: NeonSqlClient,
+  project: StudentProject
+): Promise<StudentProject> {
+  const res = await sql.query(
+    `INSERT INTO student_projects (
+      id, sort_order, title, student_author, category, description, technologies_json,
+      live_url, github_url, screenshot_url, visual_scheme, highlights_json, featured, published
+    ) VALUES (
+      $1,
+      COALESCE((SELECT MIN(sort_order) - 1 FROM student_projects), 0),
+      $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
+    ) RETURNING *`,
+    [
+      project.id,
+      project.title,
+      project.studentAuthor,
+      project.category,
+      project.description,
+      JSON.stringify(project.technologies ?? []),
+      project.liveUrl,
+      project.githubUrl ?? null,
+      project.screenshotUrl ?? null,
+      project.visualScheme,
+      JSON.stringify(project.highlights ?? []),
+      Boolean(project.featured),
+      Boolean(project.published),
+    ]
+  );
+  return mapPgProjectRow(res.rows[0] as Record<string, unknown>);
+}
+
+export async function updateProjectInPg(
+  sql: NeonSqlClient,
+  id: string,
+  patch: ProjectUpdatePatch
+): Promise<StudentProject | null> {
+  const assignments: string[] = [];
+  const params: unknown[] = [id];
+  const push = (col: string, val: unknown) => {
+    params.push(val);
+    assignments.push(`${col} = $${params.length}`);
+  };
+
+  if (patch.title !== undefined) push('title', patch.title);
+  if (patch.studentAuthor !== undefined) push('student_author', patch.studentAuthor);
+  if (patch.category !== undefined) push('category', patch.category);
+  if (patch.description !== undefined) push('description', patch.description);
+  if (patch.technologies !== undefined) push('technologies_json', JSON.stringify(patch.technologies));
+  if (patch.liveUrl !== undefined) push('live_url', patch.liveUrl);
+  if (patch.githubUrl !== undefined) push('github_url', patch.githubUrl);
+  if (patch.screenshotUrl !== undefined) push('screenshot_url', patch.screenshotUrl);
+  if (patch.visualScheme !== undefined) push('visual_scheme', patch.visualScheme);
+  if (patch.highlights !== undefined) push('highlights_json', JSON.stringify(patch.highlights));
+  if (patch.featured !== undefined) push('featured', Boolean(patch.featured));
+  if (patch.published !== undefined) push('published', Boolean(patch.published));
+
+  if (assignments.length === 0) {
+    return readProjectByIdFromPg(sql, id);
+  }
+
+  const res = await sql.query(
+    `UPDATE student_projects SET ${assignments.join(', ')} WHERE id = $1 RETURNING *`,
+    params
+  );
+  if (res.rows.length === 0) return null;
+  return mapPgProjectRow(res.rows[0] as Record<string, unknown>);
+}
+
+export async function createAdminReviewInPg(
+  sql: NeonSqlClient,
+  review: StudentReview
+): Promise<StudentReview> {
+  const res = await sql.query(
+    `INSERT INTO student_reviews (
+      id, sort_order, student_name, initials, course_name, rating, review_text,
+      review_date, status, featured, published
+    ) VALUES (
+      $1,
+      COALESCE((SELECT MIN(sort_order) - 1 FROM student_reviews), 0),
+      $2, $3, $4, $5, $6, $7, $8, $9, $10
+    ) RETURNING *`,
+    [
+      review.id,
+      review.studentName,
+      review.initials,
+      review.courseName ?? null,
+      review.rating,
+      review.reviewText,
+      review.reviewDate,
+      review.status,
+      Boolean(review.featured),
+      Boolean(review.published),
+    ]
+  );
+  return mapPgReviewRow(res.rows[0] as Record<string, unknown>);
+}
+
+export async function updateReviewInPg(
+  sql: NeonSqlClient,
+  id: string,
+  patch: ReviewUpdatePatch
+): Promise<StudentReview | null> {
+  const assignments: string[] = [];
+  const params: unknown[] = [id];
+  const push = (col: string, val: unknown) => {
+    params.push(val);
+    assignments.push(`${col} = $${params.length}`);
+  };
+
+  if (patch.studentName !== undefined) push('student_name', patch.studentName);
+  if (patch.initials !== undefined) push('initials', patch.initials);
+  if (patch.courseName !== undefined) push('course_name', patch.courseName);
+  if (patch.rating !== undefined) push('rating', patch.rating);
+  if (patch.reviewText !== undefined) push('review_text', patch.reviewText);
+  if (patch.reviewDate !== undefined) push('review_date', patch.reviewDate);
+  if (patch.featured !== undefined) push('featured', Boolean(patch.featured));
+
+  if (patch.status !== undefined && patch.published !== undefined) {
+    push('status', patch.status);
+    push('published', Boolean(patch.published));
+  } else if (patch.status !== undefined) {
+    push('status', patch.status);
+    push('published', patch.status === 'approved');
+  } else if (patch.published !== undefined) {
+    const pub = Boolean(patch.published);
+    params.push(pub);
+    const pubParam = `$${params.length}`;
+    assignments.push(`published = ${pubParam}`);
+    assignments.push(
+      `status = CASE WHEN ${pubParam} AND status <> 'approved' THEN 'approved' ELSE status END`
+    );
+  }
+
+  if (assignments.length === 0) {
+    const existing = await sql.query(`SELECT * FROM student_reviews WHERE id = $1 LIMIT 1`, [id]);
+    return existing.rows.length > 0 ? mapPgReviewRow(existing.rows[0] as Record<string, unknown>) : null;
+  }
+
+  const res = await sql.query(
+    `UPDATE student_reviews SET ${assignments.join(', ')} WHERE id = $1 RETURNING *`,
+    params
+  );
+  if (res.rows.length === 0) return null;
+  return mapPgReviewRow(res.rows[0] as Record<string, unknown>);
+}
+
+export async function moderateReviewInPg(
+  sql: NeonSqlClient,
+  id: string,
+  status: ReviewModerationStatus,
+  published: boolean
+): Promise<StudentReview | null> {
+  const res = await sql.query(
+    `UPDATE student_reviews SET status = $2, published = $3 WHERE id = $1 RETURNING *`,
+    [id, status, published]
+  );
+  if (res.rows.length === 0) return null;
+  return mapPgReviewRow(res.rows[0] as Record<string, unknown>);
+}
+
+export async function createGalleryItemInPg(
+  sql: NeonSqlClient,
+  item: GalleryItem
+): Promise<GalleryItem> {
+  const res = await sql.query(
+    `INSERT INTO gallery_items (
+      id, sort_order, title, category, caption, image_url, created_at, published
+    ) VALUES (
+      $1,
+      COALESCE((SELECT MIN(sort_order) - 1 FROM gallery_items), 0),
+      $2, $3, $4, $5, $6, $7
+    ) RETURNING *`,
+    [
+      item.id,
+      item.title,
+      item.category,
+      item.caption,
+      item.imageUrl,
+      item.createdAt,
+      Boolean(item.published),
+    ]
+  );
+  return mapPgGalleryRow(res.rows[0] as Record<string, unknown>);
+}
+
+export async function updateGalleryItemInPg(
+  sql: NeonSqlClient,
+  id: string,
+  patch: GalleryUpdatePatch
+): Promise<GalleryItem | null> {
+  const assignments: string[] = [];
+  const params: unknown[] = [id];
+  const push = (col: string, val: unknown) => {
+    params.push(val);
+    assignments.push(`${col} = $${params.length}`);
+  };
+
+  if (patch.title !== undefined) push('title', patch.title);
+  if (patch.category !== undefined) push('category', patch.category);
+  if (patch.caption !== undefined) push('caption', patch.caption);
+  if (patch.imageUrl !== undefined) push('image_url', patch.imageUrl);
+  if (patch.published !== undefined) push('published', Boolean(patch.published));
+
+  if (assignments.length === 0) {
+    return readGalleryItemByIdFromPg(sql, id);
+  }
+
+  const res = await sql.query(
+    `UPDATE gallery_items SET ${assignments.join(', ')} WHERE id = $1 RETURNING *`,
+    params
+  );
+  if (res.rows.length === 0) return null;
+  return mapPgGalleryRow(res.rows[0] as Record<string, unknown>);
+}
+
+export async function updateInquiryInPg(
+  sql: NeonSqlClient,
+  id: string,
+  patch: InquiryUpdatePatch
+): Promise<ContactInquiry | null> {
+  const assignments: string[] = [];
+  const params: unknown[] = [id];
+  const push = (col: string, val: unknown) => {
+    params.push(val);
+    assignments.push(`${col} = $${params.length}`);
+  };
+
+  if (patch.adminReply !== undefined) {
+    push('admin_reply', patch.adminReply);
+    if (patch.adminReply) {
+      push('replied_at', patch.repliedAt ?? new Date().toISOString().split('T')[0]);
+      push('status', patch.status ?? 'Reviewed');
+    } else if (patch.status !== undefined) {
+      push('status', patch.status);
+    }
+  } else if (patch.status !== undefined) {
+    push('status', patch.status);
+  }
+
+  if (assignments.length === 0) {
+    return readInquiryByIdFromPg(sql, id);
+  }
+
+  const res = await sql.query(
+    `UPDATE contact_inquiries SET ${assignments.join(', ')} WHERE id = $1 RETURNING *`,
+    params
+  );
+  if (res.rows.length === 0) return null;
+  return mapPgInquiryRow(res.rows[0] as Record<string, unknown>);
+}
+
+export async function updateHomepageContentInPg(
+  sql: NeonSqlClient,
+  patch: HomepageUpdatePatch
+): Promise<HomepageContent> {
+  const defaults = hydrateHomepageContent();
+  const { promoBanner, clearHeroImageUrl, ...topPatch } = patch;
+  const topJson = JSON.stringify(topPatch);
+  const promoJson = promoBanner ? JSON.stringify(promoBanner) : null;
+  const unsetKeys = clearHeroImageUrl ? ['heroImageUrl'] : [];
+  const nowIso = new Date().toISOString();
+  const initialMerged = hydrateHomepageContent({
+    ...topPatch,
+    ...(promoBanner ? { promoBanner } : {}),
+  });
+  if (clearHeroImageUrl) {
+    delete initialMerged.heroImageUrl;
+  }
+
+  const res = await sql.query(
+    `INSERT INTO site_config (key, value_json, updated_at)
+     VALUES ('homepageContent', $1, $2)
+     ON CONFLICT (key) DO UPDATE SET
+       value_json = (
+         (
+           $3::jsonb
+           || COALESCE(NULLIF(site_config.value_json, '')::jsonb, '{}'::jsonb)
+           || $4::jsonb
+           || CASE
+                WHEN $5::text IS NOT NULL THEN jsonb_build_object(
+                  'promoBanner',
+                  ($6::jsonb || COALESCE(site_config.value_json::jsonb -> 'promoBanner', '{}'::jsonb) || $5::jsonb)
+                )
+                ELSE '{}'::jsonb
+              END
+         ) - $7::text[]
+       )::text,
+       updated_at = $2
+     RETURNING value_json`,
+    [
+      JSON.stringify(initialMerged),
+      nowIso,
+      JSON.stringify(defaults),
+      topJson,
+      promoJson,
+      JSON.stringify(defaults.promoBanner),
+      unsetKeys,
+    ]
+  );
+
+  const raw = (res.rows[0] as { value_json?: unknown } | undefined)?.value_json;
+  return hydrateHomepageContent(parseJsonSafe<Partial<HomepageContent>>(raw, initialMerged));
+}
+
+export async function updateAboutContentInPg(
+  sql: NeonSqlClient,
+  patch: AboutUpdatePatch
+): Promise<AboutContent> {
+  const defaults = hydrateAboutContent();
+  const { sectionVisibility, clearShowcaseImageUrl, ...topPatch } = patch;
+  const topJson = JSON.stringify(topPatch);
+  const visJson = sectionVisibility ? JSON.stringify(sectionVisibility) : null;
+  const unsetKeys = clearShowcaseImageUrl ? ['showcaseImageUrl'] : [];
+  const nowIso = new Date().toISOString();
+  const initialMerged = hydrateAboutContent({
+    ...topPatch,
+    ...(sectionVisibility ? { sectionVisibility } : {}),
+  });
+  if (clearShowcaseImageUrl) {
+    delete initialMerged.showcaseImageUrl;
+  }
+
+  const res = await sql.query(
+    `INSERT INTO site_config (key, value_json, updated_at)
+     VALUES ('aboutContent', $1, $2)
+     ON CONFLICT (key) DO UPDATE SET
+       value_json = (
+         (
+           $3::jsonb
+           || COALESCE(NULLIF(site_config.value_json, '')::jsonb, '{}'::jsonb)
+           || $4::jsonb
+           || CASE
+                WHEN $5::text IS NOT NULL THEN jsonb_build_object(
+                  'sectionVisibility',
+                  ($6::jsonb || COALESCE(site_config.value_json::jsonb -> 'sectionVisibility', '{}'::jsonb) || $5::jsonb)
+                )
+                ELSE '{}'::jsonb
+              END
+         ) - $7::text[]
+       )::text,
+       updated_at = $2
+     RETURNING value_json`,
+    [
+      JSON.stringify(initialMerged),
+      nowIso,
+      JSON.stringify(defaults),
+      topJson,
+      visJson,
+      JSON.stringify(defaults.sectionVisibility),
+      unsetKeys,
+    ]
+  );
+
+  const raw = (res.rows[0] as { value_json?: unknown } | undefined)?.value_json;
+  return hydrateAboutContent(parseJsonSafe<Partial<AboutContent>>(raw, initialMerged));
+}
+
+export async function updateSiteSettingsInPg(
+  sql: NeonSqlClient,
+  patch: Partial<SiteSettings>
+): Promise<SiteSettings> {
+  const defaults = hydrateSiteSettings();
+  const { controls: _ignoredControls, ...topPatch } = patch;
+  const topJson = JSON.stringify(topPatch);
+  const hasAdmissionsOpen = typeof patch.admissionsOpen === 'boolean';
+  const admissionsOpenBool = hasAdmissionsOpen ? Boolean(patch.admissionsOpen) : null;
+  const nowIso = new Date().toISOString();
+  const initialMerged = hydrateSiteSettings(patch);
+  if (hasAdmissionsOpen) {
+    initialMerged.controls = {
+      ...initialMerged.controls,
+      showAdmissionForm: Boolean(patch.admissionsOpen),
+    };
+  }
+
+  const results = await sql.transaction((txn) => [
+    txn.query(
+      `INSERT INTO site_config (key, value_json, updated_at)
+       VALUES ('siteSettings', $1, $2)
+       ON CONFLICT (key) DO UPDATE SET
+         value_json = (
+           CASE
+             WHEN $5::boolean IS NOT NULL THEN jsonb_set(
+               $3::jsonb
+               || COALESCE(NULLIF(site_config.value_json, '')::jsonb, '{}'::jsonb)
+               || $4::jsonb,
+               '{controls,showAdmissionForm}',
+               to_jsonb($5::boolean),
+               true
+             )
+             ELSE (
+               $3::jsonb
+               || COALESCE(NULLIF(site_config.value_json, '')::jsonb, '{}'::jsonb)
+               || $4::jsonb
+             )
+           END
+         )::text,
+         updated_at = $2
+       RETURNING value_json`,
+      [JSON.stringify(initialMerged), nowIso, JSON.stringify(defaults), topJson, admissionsOpenBool]
+    ),
+    txn.query(
+      `INSERT INTO site_config (key, value_json, updated_at)
+       SELECT 'websiteControls', (value_json::jsonb -> 'controls')::text, $1
+       FROM site_config WHERE key = 'siteSettings'
+       ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at`,
+      [nowIso]
+    ),
+  ]);
+
+  const raw = (results[0].rows[0] as { value_json?: unknown } | undefined)?.value_json;
+  return hydrateSiteSettings(parseJsonSafe<Partial<SiteSettings>>(raw, initialMerged));
+}
+
+export async function updateWebsiteControlsInPg(
+  sql: NeonSqlClient,
+  patch: Partial<WebsiteControls>
+): Promise<WebsiteControls> {
+  const defaults = hydrateSiteSettings();
+  const patchJson = JSON.stringify(patch);
+  const hasShowAdmissionForm = typeof patch.showAdmissionForm === 'boolean';
+  const showAdmissionFormBool = hasShowAdmissionForm ? Boolean(patch.showAdmissionForm) : null;
+  const nowIso = new Date().toISOString();
+  const initialSettings = hydrateSiteSettings({
+    ...(hasShowAdmissionForm ? { admissionsOpen: Boolean(patch.showAdmissionForm) } : {}),
+    controls: {
+      ...defaults.controls,
+      ...patch,
+    },
+  });
+
+  const results = await sql.transaction((txn) => [
+    txn.query(
+      `INSERT INTO site_config (key, value_json, updated_at)
+       VALUES ('siteSettings', $1, $2)
+       ON CONFLICT (key) DO UPDATE SET
+         value_json = (
+           jsonb_set(
+             $3::jsonb || COALESCE(NULLIF(site_config.value_json, '')::jsonb, '{}'::jsonb),
+             '{controls}',
+             ($4::jsonb || COALESCE(site_config.value_json::jsonb -> 'controls', '{}'::jsonb) || $5::jsonb),
+             true
+           )
+           || CASE
+                WHEN $6::boolean IS NOT NULL THEN jsonb_build_object('admissionsOpen', $6::boolean)
+                ELSE '{}'::jsonb
+              END
+         )::text,
+         updated_at = $2
+       RETURNING value_json`,
+      [
+        JSON.stringify(initialSettings),
+        nowIso,
+        JSON.stringify(defaults),
+        JSON.stringify(defaults.controls),
+        patchJson,
+        showAdmissionFormBool,
+      ]
+    ),
+    txn.query(
+      `INSERT INTO site_config (key, value_json, updated_at)
+       SELECT 'websiteControls', (value_json::jsonb -> 'controls')::text, $1
+       FROM site_config WHERE key = 'siteSettings'
+       ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at`,
+      [nowIso]
+    ),
+  ]);
+
+  const raw = (results[0].rows[0] as { value_json?: unknown } | undefined)?.value_json;
+  return hydrateSiteSettings(parseJsonSafe<Partial<SiteSettings>>(raw, initialSettings)).controls;
+}
+
 export async function deleteRecordByIdFromPg(
   sql: NeonSqlClient,
   table: DeletableEntityTable,
@@ -939,40 +1681,68 @@ export async function checkRateLimitInPg(
   const now = Date.now();
   const cutoff = now - windowMs;
 
-  const existingRes = await sql.query(
-    `SELECT timestamps_json FROM rate_limits WHERE key = $1 LIMIT 1`,
-    [key]
-  );
+  const results = await sql.transaction((txn) => [
+    txn.query(
+      `INSERT INTO rate_limits (key, timestamps_json, updated_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (key) DO UPDATE SET
+         timestamps_json = (
+           COALESCE(
+             (
+               SELECT jsonb_agg(elem ORDER BY (elem::text)::numeric ASC)
+               FROM jsonb_array_elements(
+                 CASE
+                   WHEN left(ltrim(rate_limits.timestamps_json), 1) = '['
+                   THEN rate_limits.timestamps_json::jsonb
+                   ELSE '[]'::jsonb
+                 END
+               ) AS elem
+               WHERE jsonb_typeof(elem) = 'number'
+                 AND (elem::text)::numeric > $4::bigint
+             ),
+             '[]'::jsonb
+           ) || jsonb_build_array($3::bigint)
+         )::text,
+         updated_at = $3::bigint
+       WHERE COALESCE(
+         (
+           SELECT COUNT(*)
+           FROM jsonb_array_elements(
+             CASE
+               WHEN left(ltrim(rate_limits.timestamps_json), 1) = '['
+               THEN rate_limits.timestamps_json::jsonb
+               ELSE '[]'::jsonb
+             END
+           ) AS elem
+           WHERE jsonb_typeof(elem) = 'number'
+             AND (elem::text)::numeric > $4::bigint
+         ),
+         0
+       ) < $5::integer
+       RETURNING timestamps_json`,
+      [key, JSON.stringify([now]), now, cutoff, maxAttempts]
+    ),
+    txn.query(`SELECT timestamps_json FROM rate_limits WHERE key = $1 LIMIT 1`, [key]),
+  ]);
+
+  if (results[0].rows.length > 0) {
+    return { allowed: true, retryAfterSec: 0 };
+  }
 
   let timestamps: number[] = [];
-  const row = existingRes.rows[0] as { timestamps_json?: string } | undefined;
+  const row = results[1].rows[0] as { timestamps_json?: string } | undefined;
   if (row?.timestamps_json) {
     const parsed = parseJsonSafe<unknown>(row.timestamps_json, []);
     if (Array.isArray(parsed)) {
-      timestamps = parsed.filter((t): t is number => typeof t === 'number' && t > cutoff);
+      timestamps = parsed
+        .filter((t): t is number => typeof t === 'number' && t > cutoff)
+        .sort((a, b) => a - b);
     }
   }
 
-  if (timestamps.length >= maxAttempts) {
-    const oldest = timestamps[0];
-    const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
-    await sql.query(
-      `INSERT INTO rate_limits (key, timestamps_json, updated_at)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (key) DO UPDATE SET timestamps_json = EXCLUDED.timestamps_json, updated_at = EXCLUDED.updated_at`,
-      [key, JSON.stringify(timestamps), now]
-    );
-    return { allowed: false, retryAfterSec };
-  }
-
-  timestamps.push(now);
-  await sql.query(
-    `INSERT INTO rate_limits (key, timestamps_json, updated_at)
-     VALUES ($1, $2, $3)
-     ON CONFLICT (key) DO UPDATE SET timestamps_json = EXCLUDED.timestamps_json, updated_at = EXCLUDED.updated_at`,
-    [key, JSON.stringify(timestamps), now]
-  );
-  return { allowed: true, retryAfterSec: 0 };
+  const oldest = timestamps[0] ?? now;
+  const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+  return { allowed: false, retryAfterSec };
 }
 
 export async function resetRateLimitInPg(key: string): Promise<void> {

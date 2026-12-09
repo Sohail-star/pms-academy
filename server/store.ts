@@ -1,31 +1,107 @@
 import path from 'node:path';
 import type {
+  AboutContent,
+  AdmissionApplication,
+  ContactInquiry,
+  Course,
+  GalleryItem,
+  HomepageContent,
+  ReviewModerationStatus,
+  SiteSettings,
+  StudentProject,
+  StudentReview,
+  SuccessStory,
+  WebsiteControls,
+} from '../src/types/academy.ts';
+import type {
+  AboutUpdatePatch,
   AcademyStoreData,
   AdminAuthSnapshot,
   AdminSessionRecord,
+  AdmissionUpdatePatch,
+  CourseUpdatePatch,
   DeletableEntityTable,
+  GalleryUpdatePatch,
+  HomepageUpdatePatch,
+  InquiryUpdatePatch,
+  ProjectUpdatePatch,
+  PublicAdmissionCreateInput,
+  PublicAdmissionCreateResult,
+  PublicInquiryCreateResult,
+  PublicReviewCreateResult,
+  ReviewUpdatePatch,
+  StoryUpdatePatch,
   SuperAdminAccount,
 } from './db-defaults.ts';
 import {
   checkPostgresHealth,
+  createAdminReviewInPg,
   createAdminSessionInPg,
+  createCourseInPg,
+  createGalleryItemInPg,
+  createProjectInPg,
+  createPublicAdmissionInPg,
+  createPublicInquiryInPg,
+  createPublicReviewInPg,
   createSingleSuperAdminInPg,
+  createStoryInPg,
   deleteAdminSessionFromPg,
   deleteRecordByIdFromPg,
   getAdminAuthSnapshotFromPg,
   getPostgresPool,
   isPostgresConfigured,
+  moderateReviewInPg,
+  readAboutContentFromPg,
+  readAdmissionByIdFromPg,
+  readAdmissionsFromPg,
   readAllFromPg,
+  readCourseByIdFromPg,
+  readCourseBySlugOrIdFromPg,
+  readCoursesFromPg,
+  readGalleryFromPg,
+  readGalleryItemByIdFromPg,
+  readHomepageContentFromPg,
+  readInquiriesFromPg,
+  readInquiryByIdFromPg,
+  readProjectByIdFromPg,
+  readProjectsFromPg,
+  readReviewsFromPg,
+  readSiteSettingsFromPg,
+  readStoriesFromPg,
+  readStoryByIdFromPg,
   shutdownPostgres,
+  updateAboutContentInPg,
   updateAdminPasswordInPg,
-  writeAllToPg,
+  updateAdmissionInPg,
+  updateCourseInPg,
+  updateGalleryItemInPg,
+  updateHomepageContentInPg,
+  updateInquiryInPg,
+  updateProjectInPg,
+  updateReviewInPg,
+  updateSiteSettingsInPg,
+  updateStoryInPg,
+  updateWebsiteControlsInPg,
 } from './postgres.ts';
 
 export type {
+  AboutUpdatePatch,
   AcademyStoreData,
   AdminAuthSnapshot,
   AdminSessionRecord,
+  AdmissionUpdatePatch,
+  CourseUpdatePatch,
   DeletableEntityTable,
+  GalleryUpdatePatch,
+  HomepageUpdatePatch,
+  InquiryUpdatePatch,
+  ProjectUpdatePatch,
+  PublicAdmissionCreateInput,
+  PublicAdmissionCreateResult,
+  PublicInquiryCreateResult,
+  PublicReviewCreateResult,
+  ReviewUpdatePatch,
+  StoryUpdatePatch,
   SuperAdminAccount,
 };
 
@@ -48,8 +124,6 @@ async function loadSqliteModule(): Promise<SqliteModule> {
   return sqliteModulePromise;
 }
 
-let writeQueue: Promise<void> = Promise.resolve();
-
 export async function checkDatabaseHealth(): Promise<{
   ok: boolean;
   engine: 'sqlite' | 'postgresql';
@@ -65,7 +139,6 @@ export async function checkDatabaseHealth(): Promise<{
 }
 
 export async function readStore(): Promise<AcademyStoreData> {
-  await writeQueue;
   if (isPostgresConfigured()) {
     const sql = await getPostgresPool();
     return readAllFromPg(sql);
@@ -75,8 +148,177 @@ export async function readStore(): Promise<AcademyStoreData> {
   return sqlite.readAllFromDb(db);
 }
 
+export async function readSiteSettingsFromStore(): Promise<SiteSettings> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return readSiteSettingsFromPg(sql);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.readSiteSettingsFromDb(db);
+}
+
+export async function readHomepageContentFromStore(): Promise<HomepageContent> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return readHomepageContentFromPg(sql);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.readHomepageContentFromDb(db);
+}
+
+export async function readAboutContentFromStore(): Promise<AboutContent> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return readAboutContentFromPg(sql);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.readAboutContentFromDb(db);
+}
+
+export async function readCoursesFromStore(): Promise<Course[]> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return readCoursesFromPg(sql);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.readCoursesFromDb(db);
+}
+
+export async function readCourseByIdFromStore(id: string): Promise<Course | null> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return readCourseByIdFromPg(sql, id);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.readCourseByIdFromDb(db, id);
+}
+
+export async function readCourseBySlugOrIdFromStore(slugOrId: string): Promise<Course | null> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return readCourseBySlugOrIdFromPg(sql, slugOrId);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.readCourseBySlugOrIdFromDb(db, slugOrId);
+}
+
+export async function readStoriesFromStore(): Promise<SuccessStory[]> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return readStoriesFromPg(sql);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.readStoriesFromDb(db);
+}
+
+export async function readStoryByIdFromStore(id: string): Promise<SuccessStory | null> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return readStoryByIdFromPg(sql, id);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.readStoryByIdFromDb(db, id);
+}
+
+export async function readProjectsFromStore(): Promise<StudentProject[]> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return readProjectsFromPg(sql);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.readProjectsFromDb(db);
+}
+
+export async function readProjectByIdFromStore(id: string): Promise<StudentProject | null> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return readProjectByIdFromPg(sql, id);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.readProjectByIdFromDb(db, id);
+}
+
+export async function readReviewsFromStore(): Promise<StudentReview[]> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return readReviewsFromPg(sql);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.readReviewsFromDb(db);
+}
+
+export async function readGalleryFromStore(): Promise<GalleryItem[]> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return readGalleryFromPg(sql);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.readGalleryFromDb(db);
+}
+
+export async function readGalleryItemByIdFromStore(id: string): Promise<GalleryItem | null> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return readGalleryItemByIdFromPg(sql, id);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.readGalleryItemByIdFromDb(db, id);
+}
+
+export async function readAdmissionsFromStore(): Promise<AdmissionApplication[]> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return readAdmissionsFromPg(sql);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.readAdmissionsFromDb(db);
+}
+
+export async function readAdmissionByIdFromStore(id: string): Promise<AdmissionApplication | null> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return readAdmissionByIdFromPg(sql, id);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.readAdmissionByIdFromDb(db, id);
+}
+
+export async function readInquiriesFromStore(): Promise<ContactInquiry[]> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return readInquiriesFromPg(sql);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.readInquiriesFromDb(db);
+}
+
+export async function readInquiryByIdFromStore(id: string): Promise<ContactInquiry | null> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return readInquiryByIdFromPg(sql, id);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.readInquiryByIdFromDb(db, id);
+}
+
 export async function getAuthStatusFromStore(rawSessionTokenHash?: string): Promise<AdminAuthSnapshot> {
-  await writeQueue;
   if (isPostgresConfigured()) {
     const sql = await getPostgresPool();
     return getAdminAuthSnapshotFromPg(sql, rawSessionTokenHash);
@@ -86,143 +328,308 @@ export async function getAuthStatusFromStore(rawSessionTokenHash?: string): Prom
   return sqlite.getAdminAuthSnapshotFromDb(db, rawSessionTokenHash);
 }
 
-export function setupSuperAdminInStore(
+export async function setupSuperAdminInStore(
   account: SuperAdminAccount
 ): Promise<{ conflict: boolean; account?: SuperAdminAccount }> {
-  const next = writeQueue.then(async () => {
-    if (isPostgresConfigured()) {
-      const sql = await getPostgresPool();
-      return createSingleSuperAdminInPg(sql, account);
-    }
-    const sqlite = await loadSqliteModule();
-    const db = await sqlite.getDatabase();
-    return sqlite.createSingleSuperAdminInDb(db, account);
-  });
-
-  writeQueue = next.then(
-    () => undefined,
-    () => undefined
-  );
-
-  return next;
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return createSingleSuperAdminInPg(sql, account);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.createSingleSuperAdminInDb(db, account);
 }
 
-export function createAdminSessionInStore(session: AdminSessionRecord): Promise<void> {
-  const next = writeQueue.then(async () => {
-    if (isPostgresConfigured()) {
-      const sql = await getPostgresPool();
-      await createAdminSessionInPg(sql, session);
-      return;
-    }
-    const sqlite = await loadSqliteModule();
-    const db = await sqlite.getDatabase();
-    sqlite.createAdminSessionInDb(db, session);
-  });
-
-  writeQueue = next.then(
-    () => undefined,
-    () => undefined
-  );
-
-  return next;
+export async function createAdminSessionInStore(session: AdminSessionRecord): Promise<void> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    await createAdminSessionInPg(sql, session);
+    return;
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  sqlite.createAdminSessionInDb(db, session);
 }
 
-export function deleteAdminSessionFromStore(tokenHash: string): Promise<void> {
-  const next = writeQueue.then(async () => {
-    if (isPostgresConfigured()) {
-      const sql = await getPostgresPool();
-      await deleteAdminSessionFromPg(sql, tokenHash);
-      return;
-    }
-    const sqlite = await loadSqliteModule();
-    const db = await sqlite.getDatabase();
-    sqlite.deleteAdminSessionFromDb(db, tokenHash);
-  });
-
-  writeQueue = next.then(
-    () => undefined,
-    () => undefined
-  );
-
-  return next;
+export async function deleteAdminSessionFromStore(tokenHash: string): Promise<void> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    await deleteAdminSessionFromPg(sql, tokenHash);
+    return;
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  sqlite.deleteAdminSessionFromDb(db, tokenHash);
 }
 
-export function updateAdminPasswordInStore(
+export async function updateAdminPasswordInStore(
   adminId: string,
   nextPasswordHash: string,
   keepTokenHash?: string
 ): Promise<boolean> {
-  const next = writeQueue.then(async () => {
-    if (isPostgresConfigured()) {
-      const sql = await getPostgresPool();
-      return updateAdminPasswordInPg(sql, adminId, nextPasswordHash, keepTokenHash);
-    }
-    const sqlite = await loadSqliteModule();
-    const db = await sqlite.getDatabase();
-    return sqlite.updateAdminPasswordInDb(db, adminId, nextPasswordHash, keepTokenHash);
-  });
-
-  writeQueue = next.then(
-    () => undefined,
-    () => undefined
-  );
-
-  return next;
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return updateAdminPasswordInPg(sql, adminId, nextPasswordHash, keepTokenHash);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.updateAdminPasswordInDb(db, adminId, nextPasswordHash, keepTokenHash);
 }
 
-export function mutateStore<T>(mutator: (store: AcademyStoreData) => Promise<T> | T): Promise<T> {
-  const next = writeQueue.then(async () => {
-    if (isPostgresConfigured()) {
-      const sql = await getPostgresPool();
-      const store = await readAllFromPg(sql);
-      const result = await mutator(store);
-      const now = Date.now();
-      store.sessions = store.sessions.filter((s) => s.expiresAt > now);
-      await writeAllToPg(sql, store);
-      return result;
-    }
-    const sqlite = await loadSqliteModule();
-    const db = await sqlite.getDatabase();
-    const store = sqlite.readAllFromDb(db);
-    const result = await mutator(store);
-    const now = Date.now();
-    store.sessions = store.sessions.filter((s) => s.expiresAt > now);
-    sqlite.writeAllToDb(db, store);
-    return result;
-  });
-
-  writeQueue = next.then(
-    () => undefined,
-    () => undefined
-  );
-
-  return next;
+export async function createPublicAdmissionInStore(
+  input: PublicAdmissionCreateInput
+): Promise<PublicAdmissionCreateResult> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return createPublicAdmissionInPg(sql, input);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.createPublicAdmissionInDb(db, input);
 }
 
-export function deleteRecordFromStore(
+export async function createPublicReviewInStore(
+  record: StudentReview
+): Promise<PublicReviewCreateResult> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return createPublicReviewInPg(sql, record);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.createPublicReviewInDb(db, record);
+}
+
+export async function createPublicInquiryInStore(
+  record: ContactInquiry
+): Promise<PublicInquiryCreateResult> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return createPublicInquiryInPg(sql, record);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.createPublicInquiryInDb(db, record);
+}
+
+export async function createCourseInStore(
+  course: Omit<Course, 'slug'>,
+  slugPrefix: string
+): Promise<Course> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return createCourseInPg(sql, course, slugPrefix);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.createCourseInDb(db, course, slugPrefix);
+}
+
+export async function updateCourseInStore(
+  id: string,
+  patch: CourseUpdatePatch
+): Promise<Course | null> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return updateCourseInPg(sql, id, patch);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.updateCourseInDb(db, id, patch);
+}
+
+export async function updateAdmissionInStore(
+  id: string,
+  patch: AdmissionUpdatePatch
+): Promise<AdmissionApplication | null> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return updateAdmissionInPg(sql, id, patch);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.updateAdmissionInDb(db, id, patch);
+}
+
+export async function createStoryInStore(story: SuccessStory): Promise<SuccessStory> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return createStoryInPg(sql, story);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.createStoryInDb(db, story);
+}
+
+export async function updateStoryInStore(
+  id: string,
+  patch: StoryUpdatePatch
+): Promise<SuccessStory | null> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return updateStoryInPg(sql, id, patch);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.updateStoryInDb(db, id, patch);
+}
+
+export async function createProjectInStore(project: StudentProject): Promise<StudentProject> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return createProjectInPg(sql, project);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.createProjectInDb(db, project);
+}
+
+export async function updateProjectInStore(
+  id: string,
+  patch: ProjectUpdatePatch
+): Promise<StudentProject | null> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return updateProjectInPg(sql, id, patch);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.updateProjectInDb(db, id, patch);
+}
+
+export async function createAdminReviewInStore(review: StudentReview): Promise<StudentReview> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return createAdminReviewInPg(sql, review);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.createAdminReviewInDb(db, review);
+}
+
+export async function updateReviewInStore(
+  id: string,
+  patch: ReviewUpdatePatch
+): Promise<StudentReview | null> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return updateReviewInPg(sql, id, patch);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.updateReviewInDb(db, id, patch);
+}
+
+export async function moderateReviewInStore(
+  id: string,
+  status: ReviewModerationStatus,
+  published: boolean
+): Promise<StudentReview | null> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return moderateReviewInPg(sql, id, status, published);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.moderateReviewInDb(db, id, status, published);
+}
+
+export async function createGalleryItemInStore(item: GalleryItem): Promise<GalleryItem> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return createGalleryItemInPg(sql, item);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.createGalleryItemInDb(db, item);
+}
+
+export async function updateGalleryItemInStore(
+  id: string,
+  patch: GalleryUpdatePatch
+): Promise<GalleryItem | null> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return updateGalleryItemInPg(sql, id, patch);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.updateGalleryItemInDb(db, id, patch);
+}
+
+export async function updateInquiryInStore(
+  id: string,
+  patch: InquiryUpdatePatch
+): Promise<ContactInquiry | null> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return updateInquiryInPg(sql, id, patch);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.updateInquiryInDb(db, id, patch);
+}
+
+export async function updateHomepageContentInStore(
+  patch: HomepageUpdatePatch
+): Promise<HomepageContent> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return updateHomepageContentInPg(sql, patch);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.updateHomepageContentInDb(db, patch);
+}
+
+export async function updateAboutContentInStore(patch: AboutUpdatePatch): Promise<AboutContent> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return updateAboutContentInPg(sql, patch);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.updateAboutContentInDb(db, patch);
+}
+
+export async function updateSiteSettingsInStore(
+  patch: Partial<SiteSettings>
+): Promise<SiteSettings> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return updateSiteSettingsInPg(sql, patch);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.updateSiteSettingsInDb(db, patch);
+}
+
+export async function updateWebsiteControlsInStore(
+  patch: Partial<WebsiteControls>
+): Promise<WebsiteControls> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return updateWebsiteControlsInPg(sql, patch);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.updateWebsiteControlsInDb(db, patch);
+}
+
+export async function deleteRecordFromStore(
   table: DeletableEntityTable,
   id: string
 ): Promise<boolean> {
-  const next = writeQueue.then(async () => {
-    if (isPostgresConfigured()) {
-      const sql = await getPostgresPool();
-      return deleteRecordByIdFromPg(sql, table, id);
-    }
-    const sqlite = await loadSqliteModule();
-    const db = await sqlite.getDatabase();
-    return sqlite.deleteRecordByIdFromDb(db, table, id);
-  });
-
-  writeQueue = next.then(
-    () => undefined,
-    () => undefined
-  );
-
-  return next;
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return deleteRecordByIdFromPg(sql, table, id);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.deleteRecordByIdFromDb(db, table, id);
 }
 
 export async function shutdownDatabase(): Promise<void> {
-  await writeQueue;
   if (isPostgresConfigured()) {
     await shutdownPostgres();
     return;

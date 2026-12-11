@@ -1,9 +1,41 @@
 import crypto from 'node:crypto';
+import net from 'node:net';
 import type { Request, Response } from 'express';
 import { checkRateLimitInPg, isPostgresConfigured, resetRateLimitInPg } from './postgres.ts';
+import { scheduleExpiredRateLimitCleanup } from './store.ts';
 
 export const SESSION_COOKIE_NAME = 'pms_super_admin_session';
 export const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+
+export interface CspOptions {
+  isDevVite?: boolean;
+  allowPreviewFraming?: boolean;
+}
+
+export function buildContentSecurityPolicy(options: CspOptions = {}): string {
+  const scriptSrc = options.isDevVite ? "'self' 'unsafe-inline'" : "'self'";
+  const connectSrc = options.isDevVite ? "'self' ws: wss:" : "'self'";
+
+  const directives = [
+    "default-src 'self'",
+    `script-src ${scriptSrc}`,
+    "script-src-attr 'none'",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "img-src 'self' data: blob: https://*.public.blob.vercel-storage.com https://*.blob.vercel-storage.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    `connect-src ${connectSrc}`,
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-src 'none'",
+  ];
+
+  if (!options.allowPreviewFraming) {
+    directives.push("frame-ancestors 'none'");
+  }
+
+  return directives.join('; ');
+}
 
 const SCRYPT_N = 16384;
 const SCRYPT_R = 8;
@@ -162,23 +194,122 @@ async function loadSqliteRateLimitHelpers() {
   };
 }
 
-export function getClientIp(req: Request): string {
-  const forwarded = req.get('x-forwarded-for');
-  if (forwarded) {
-    return forwarded.split(',')[0].trim() || req.ip || 'unknown';
+const PRIVATE_OR_LOOPBACK_BLOCKLIST = new net.BlockList();
+PRIVATE_OR_LOOPBACK_BLOCKLIST.addSubnet('127.0.0.0', 8, 'ipv4');
+PRIVATE_OR_LOOPBACK_BLOCKLIST.addSubnet('10.0.0.0', 8, 'ipv4');
+PRIVATE_OR_LOOPBACK_BLOCKLIST.addSubnet('172.16.0.0', 12, 'ipv4');
+PRIVATE_OR_LOOPBACK_BLOCKLIST.addSubnet('192.168.0.0', 16, 'ipv4');
+PRIVATE_OR_LOOPBACK_BLOCKLIST.addSubnet('169.254.0.0', 16, 'ipv4');
+PRIVATE_OR_LOOPBACK_BLOCKLIST.addSubnet('100.64.0.0', 10, 'ipv4');
+PRIVATE_OR_LOOPBACK_BLOCKLIST.addAddress('::1', 'ipv6');
+PRIVATE_OR_LOOPBACK_BLOCKLIST.addSubnet('fc00::', 7, 'ipv6');
+PRIVATE_OR_LOOPBACK_BLOCKLIST.addSubnet('fe80::', 10, 'ipv6');
+
+function normalizeIp(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  let candidate = raw.trim();
+  if (!candidate || candidate.length > 64) return null;
+
+  const bracketMatch = candidate.match(/^\[([^\]]+)\](?::\d+)?$/);
+  if (bracketMatch) {
+    candidate = bracketMatch[1];
+  } else if (net.isIP(candidate) === 0 && /^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(candidate)) {
+    candidate = candidate.slice(0, candidate.lastIndexOf(':'));
   }
-  return req.ip || req.socket.remoteAddress || 'unknown';
+
+  const zoneIdx = candidate.indexOf('%');
+  if (zoneIdx > 0) {
+    candidate = candidate.slice(0, zoneIdx);
+  }
+
+  if (candidate.toLowerCase().startsWith('::ffff:')) {
+    const v4 = candidate.slice(7);
+    if (net.isIP(v4) === 4) {
+      candidate = v4;
+    }
+  }
+
+  const family = net.isIP(candidate);
+  if (family === 0) return null;
+  return family === 6 ? candidate.toLowerCase() : candidate;
+}
+
+function isPrivateOrLoopbackIp(ip: string): boolean {
+  const family = net.isIP(ip);
+  if (family === 0) return false;
+  return PRIVATE_OR_LOOPBACK_BLOCKLIST.check(ip, family === 6 ? 'ipv6' : 'ipv4');
+}
+
+function extractRightmostValidIp(
+  headerValue: string | string[] | undefined,
+  preferNonPrivate = false
+): string | null {
+  if (!headerValue) return null;
+  const rawList = Array.isArray(headerValue) ? headerValue.join(',') : headerValue;
+  const parts = rawList.split(',');
+  let rightmostValid: string | null = null;
+
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const normalized = normalizeIp(parts[i]);
+    if (!normalized) continue;
+    if (!rightmostValid) {
+      rightmostValid = normalized;
+    }
+    if (!preferNonPrivate || !isPrivateOrLoopbackIp(normalized)) {
+      return normalized;
+    }
+  }
+
+  return rightmostValid;
+}
+
+function isTruthyFlag(val: string | undefined): boolean {
+  return /^(1|true|yes)$/i.test((val || '').trim());
+}
+
+export function getClientIp(req: Request): string {
+  const socketIp = normalizeIp(req.socket?.remoteAddress);
+
+  // On Vercel, Edge Network terminates TLS and overwrites x-vercel-forwarded-for & x-real-ip.
+  // Never read leftmost x-forwarded-for entries because clients can prepend spoofed headers.
+  if (Boolean(process.env.VERCEL?.trim())) {
+    return (
+      extractRightmostValidIp(req.get('x-vercel-forwarded-for')) ||
+      normalizeIp(req.get('x-real-ip')) ||
+      extractRightmostValidIp(req.get('x-forwarded-for'), true) ||
+      socketIp ||
+      'unknown'
+    );
+  }
+
+  // Behind a configured reverse proxy (e.g. Cloud Run or TRUST_PROXY=true), only accept
+  // proxy-appended rightmost headers when the TCP peer itself is a local/private proxy hop.
+  const hasTrustedProxyEnv = Boolean(process.env.K_SERVICE?.trim()) || isTruthyFlag(process.env.TRUST_PROXY);
+  if (hasTrustedProxyEnv && socketIp && isPrivateOrLoopbackIp(socketIp)) {
+    return (
+      extractRightmostValidIp(req.get('x-forwarded-for'), true) ||
+      normalizeIp(req.get('x-real-ip')) ||
+      socketIp
+    );
+  }
+
+  // Direct / local development connections ignore all client-supplied forwarding headers.
+  return socketIp || 'unknown';
 }
 
 export async function checkAuthRateLimit(
   ip: string
 ): Promise<{ allowed: boolean; retryAfterSec: number }> {
   const key = `auth:${ip}`;
+  let result: { allowed: boolean; retryAfterSec: number };
   if (isPostgresConfigured()) {
-    return checkRateLimitInPg(key, AUTH_WINDOW_MS, AUTH_MAX_ATTEMPTS);
+    result = await checkRateLimitInPg(key, AUTH_WINDOW_MS, AUTH_MAX_ATTEMPTS);
+  } else {
+    const sqlite = await loadSqliteRateLimitHelpers();
+    result = sqlite.check(key, AUTH_WINDOW_MS, AUTH_MAX_ATTEMPTS);
   }
-  const sqlite = await loadSqliteRateLimitHelpers();
-  return sqlite.check(key, AUTH_WINDOW_MS, AUTH_MAX_ATTEMPTS);
+  scheduleExpiredRateLimitCleanup();
+  return result;
 }
 
 export async function resetAuthRateLimit(ip: string): Promise<void> {
@@ -199,11 +330,15 @@ export async function checkPublicRateLimit(
   bucket: 'admissions' | 'reviews' | 'contact'
 ): Promise<{ allowed: boolean; retryAfterSec: number }> {
   const key = `pub:${bucket}:${ip}`;
+  let result: { allowed: boolean; retryAfterSec: number };
   if (isPostgresConfigured()) {
-    return checkRateLimitInPg(key, PUBLIC_WINDOW_MS, PUBLIC_MAX_SUBMISSIONS);
+    result = await checkRateLimitInPg(key, PUBLIC_WINDOW_MS, PUBLIC_MAX_SUBMISSIONS);
+  } else {
+    const sqlite = await loadSqliteRateLimitHelpers();
+    result = sqlite.check(key, PUBLIC_WINDOW_MS, PUBLIC_MAX_SUBMISSIONS);
   }
-  const sqlite = await loadSqliteRateLimitHelpers();
-  return sqlite.check(key, PUBLIC_WINDOW_MS, PUBLIC_MAX_SUBMISSIONS);
+  scheduleExpiredRateLimitCleanup();
+  return result;
 }
 
 // Verify Origin / Referer and custom X-Requested-With header on state-changing admin routes
@@ -213,30 +348,50 @@ export function verifyCsrf(req: Request): boolean {
     return false;
   }
 
-  const forwardedHost = req.get('x-forwarded-host')?.split(',')[0].trim().toLowerCase();
-  const host = (forwardedHost || req.get('host') || '').toLowerCase();
+  const isTrustedProxyRuntime =
+    Boolean(process.env.VERCEL?.trim()) ||
+    Boolean(process.env.K_SERVICE?.trim()) ||
+    isTruthyFlag(process.env.TRUST_PROXY);
+  const forwardedHost = isTrustedProxyRuntime
+    ? req.get('x-forwarded-host')?.split(',')[0].trim().toLowerCase()
+    : undefined;
+  const host = (forwardedHost || req.get('host') || '').trim().toLowerCase();
+  if (!host) {
+    return false;
+  }
 
-  const origin = req.get('origin');
-  if (origin) {
+  const expectedHttps =
+    req.secure ||
+    (isTrustedProxyRuntime &&
+      req.get('x-forwarded-proto')?.split(',')[0].trim().toLowerCase() === 'https');
+
+  const matchesTrustedOrigin = (rawValue: string): boolean => {
     try {
-      const originHost = new URL(origin).host.toLowerCase();
-      return Boolean(host && originHost === host);
+      const parsed = new URL(rawValue.trim());
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        return false;
+      }
+      if (expectedHttps && parsed.protocol !== 'https:') {
+        return false;
+      }
+      return parsed.host.toLowerCase() === host;
     } catch {
       return false;
     }
+  };
+
+  const origin = req.get('origin');
+  if (origin !== undefined) {
+    return Boolean(origin.trim()) && matchesTrustedOrigin(origin);
   }
 
   const referer = req.get('referer');
-  if (referer) {
-    try {
-      const refererHost = new URL(referer).host.toLowerCase();
-      return Boolean(host && refererHost === host);
-    } catch {
-      return false;
-    }
+  if (referer !== undefined) {
+    return Boolean(referer.trim()) && matchesTrustedOrigin(referer);
   }
 
-  return true;
+  // Reject state-changing requests that cannot establish a trustworthy same-origin header
+  return false;
 }
 
 export function isValidEmail(email: string): boolean {

@@ -37,6 +37,8 @@ import {
   type ReviewUpdatePatch,
   type StoryUpdatePatch,
   type SuperAdminAccount,
+  RATE_LIMIT_CLEANUP_INTERVAL_MS,
+  RATE_LIMIT_MAX_WINDOW_MS,
   createEmptyStoreData,
   hydrateAboutContent,
   hydrateHomepageContent,
@@ -237,6 +239,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     timestamps_json TEXT NOT NULL,
     updated_at BIGINT NOT NULL
   )`,
+  `CREATE INDEX IF NOT EXISTS idx_rate_limits_updated_at ON rate_limits(updated_at)`,
 ];
 
 async function createPgSchema(sql: NeonSqlClient): Promise<void> {
@@ -390,18 +393,24 @@ export async function readAllFromPg(sql: NeonSqlClient): Promise<AcademyStoreDat
     galleryRes,
     inquiryRes,
     configRes,
-  ] = await Promise.all([
-    sql.query(`SELECT id, email, password_hash, created_at, updated_at FROM admin_users ORDER BY created_at ASC LIMIT 1`),
-    sql.query(`SELECT token_hash, admin_id, created_at, expires_at FROM admin_sessions WHERE expires_at > $1`, [now]),
-    sql.query(`SELECT * FROM courses ORDER BY sort_order ASC`),
-    sql.query(`SELECT * FROM success_stories ORDER BY sort_order ASC`),
-    sql.query(`SELECT * FROM student_projects ORDER BY sort_order ASC`),
-    sql.query(`SELECT * FROM student_reviews ORDER BY sort_order ASC`),
-    sql.query(`SELECT * FROM admissions ORDER BY sort_order ASC`),
-    sql.query(`SELECT * FROM gallery_items ORDER BY sort_order ASC`),
-    sql.query(`SELECT * FROM contact_inquiries ORDER BY sort_order ASC`),
-    sql.query(`SELECT key, value_json FROM site_config`),
-  ]);
+  ] = await sql.transaction(
+    (txn) => [
+      txn.query(`SELECT id, email, password_hash, created_at, updated_at FROM admin_users ORDER BY created_at ASC LIMIT 1`),
+      txn.query(`SELECT token_hash, admin_id, created_at, expires_at FROM admin_sessions WHERE expires_at > $1`, [now]),
+      txn.query(`SELECT * FROM courses ORDER BY sort_order ASC`),
+      txn.query(`SELECT * FROM success_stories ORDER BY sort_order ASC`),
+      txn.query(`SELECT * FROM student_projects ORDER BY sort_order ASC`),
+      txn.query(`SELECT * FROM student_reviews ORDER BY sort_order ASC`),
+      txn.query(`SELECT * FROM admissions ORDER BY sort_order ASC`),
+      txn.query(`SELECT * FROM gallery_items ORDER BY sort_order ASC`),
+      txn.query(`SELECT * FROM contact_inquiries ORDER BY sort_order ASC`),
+      txn.query(`SELECT key, value_json FROM site_config`),
+    ],
+    {
+      isolationLevel: 'RepeatableRead',
+      readOnly: true,
+    }
+  );
 
   const adminRow = adminRes.rows[0] as
     | { id: string; email: string; password_hash: string; created_at: string; updated_at: string }
@@ -1742,6 +1751,68 @@ export async function checkRateLimitInPg(
 export async function resetRateLimitInPg(key: string): Promise<void> {
   const sql = await getPostgresPool();
   await sql.query(`DELETE FROM rate_limits WHERE key = $1`, [key]);
+}
+
+export async function cleanupExpiredRateLimitsInPg(
+  maxAgeMs: number = RATE_LIMIT_MAX_WINDOW_MS,
+  now: number = Date.now(),
+  sqlOverride?: NeonSqlClient
+): Promise<number> {
+  const sql = sqlOverride ?? (await getPostgresPool());
+  const safeMaxAgeMs = Math.max(1000, Math.floor(maxAgeMs));
+  const expiryCutoff = Math.floor(now) - safeMaxAgeMs;
+  const res = await sql.query(`DELETE FROM rate_limits WHERE updated_at <= $1::bigint`, [expiryCutoff]);
+  return Number(res.rowCount ?? 0);
+}
+
+export async function cleanupExpiredRateLimitsIfDueInPg(
+  intervalMs: number = RATE_LIMIT_CLEANUP_INTERVAL_MS,
+  maxAgeMs: number = RATE_LIMIT_MAX_WINDOW_MS,
+  now: number = Date.now(),
+  sqlOverride?: NeonSqlClient
+): Promise<{ ran: boolean; deletedCount: number }> {
+  const sql = sqlOverride ?? (await getPostgresPool());
+  const safeIntervalMs = Math.max(1000, Math.floor(intervalMs));
+  const safeMaxAgeMs = Math.max(1000, Math.floor(maxAgeMs));
+  const safeNow = Math.floor(now);
+  const claimThreshold = safeNow - safeIntervalMs;
+  const expiryCutoff = safeNow - safeMaxAgeMs;
+  const nowIso = new Date(safeNow).toISOString();
+
+  // Single atomic CTE coordinates across concurrent serverless instances:
+  // only the winning instance that advances rate_limits_last_cleanup_at executes the delete.
+  const res = await sql.query(
+    `WITH claimed AS (
+       INSERT INTO site_config (key, value_json, updated_at)
+       VALUES ('rate_limits_last_cleanup_at', $1::text, $2::text)
+       ON CONFLICT (key) DO UPDATE
+         SET value_json = EXCLUDED.value_json,
+             updated_at = EXCLUDED.updated_at
+       WHERE (
+         CASE
+           WHEN site_config.value_json ~ '^[0-9]+$' THEN site_config.value_json::bigint
+           ELSE 0
+         END
+       ) <= $3::bigint
+       RETURNING key
+     ),
+     deleted AS (
+       DELETE FROM rate_limits
+       WHERE updated_at <= $4::bigint
+         AND EXISTS (SELECT 1 FROM claimed)
+       RETURNING key
+     )
+     SELECT
+       EXISTS (SELECT 1 FROM claimed) AS ran,
+       (SELECT COUNT(*) FROM deleted)::int AS deleted_count`,
+    [String(safeNow), nowIso, claimThreshold, expiryCutoff]
+  );
+
+  const row = res.rows[0] as { ran?: boolean; deleted_count?: number | string } | undefined;
+  return {
+    ran: Boolean(row?.ran),
+    deletedCount: Number(row?.deleted_count ?? 0),
+  };
 }
 
 export async function checkPostgresHealth(): Promise<{

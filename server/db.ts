@@ -45,6 +45,8 @@ import {
   type ReviewUpdatePatch,
   type StoryUpdatePatch,
   type SuperAdminAccount,
+  RATE_LIMIT_CLEANUP_INTERVAL_MS,
+  RATE_LIMIT_MAX_WINDOW_MS,
   createEmptyStoreData,
   hydrateAboutContent,
   hydrateHomepageContent,
@@ -244,6 +246,7 @@ function createSchema(db: DatabaseSync): void {
       timestamps_json TEXT NOT NULL,
       updated_at INTEGER NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS idx_rate_limits_updated_at ON rate_limits(updated_at);
   `);
 }
 
@@ -1767,6 +1770,64 @@ export function checkRateLimitInDb(
 export function resetRateLimitInDb(db: DatabaseSync, key: string): void {
   runSqliteImmediate(db, () => {
     db.prepare(`DELETE FROM rate_limits WHERE key = ?`).run(key);
+  });
+}
+
+export function cleanupExpiredRateLimitsInDb(
+  db: DatabaseSync,
+  maxAgeMs: number = RATE_LIMIT_MAX_WINDOW_MS,
+  now: number = Date.now()
+): number {
+  const safeMaxAgeMs = Math.max(1000, Math.floor(maxAgeMs));
+  const expiryCutoff = Math.floor(now) - safeMaxAgeMs;
+  return runSqliteImmediate(db, () => {
+    const res = db
+      .prepare(`DELETE FROM rate_limits WHERE updated_at <= ?`)
+      .run(expiryCutoff);
+    return Number(res.changes ?? 0);
+  });
+}
+
+export function cleanupExpiredRateLimitsIfDueInDb(
+  db: DatabaseSync,
+  intervalMs: number = RATE_LIMIT_CLEANUP_INTERVAL_MS,
+  maxAgeMs: number = RATE_LIMIT_MAX_WINDOW_MS,
+  now: number = Date.now()
+): { ran: boolean; deletedCount: number } {
+  const safeIntervalMs = Math.max(1000, Math.floor(intervalMs));
+  const safeMaxAgeMs = Math.max(1000, Math.floor(maxAgeMs));
+  const safeNow = Math.floor(now);
+  const claimThreshold = safeNow - safeIntervalMs;
+  const expiryCutoff = safeNow - safeMaxAgeMs;
+  const nowIso = new Date(safeNow).toISOString();
+
+  return runSqliteImmediate(db, () => {
+    const existing = db
+      .prepare(`SELECT value_json FROM site_config WHERE key = 'rate_limits_last_cleanup_at' LIMIT 1`)
+      .get() as { value_json?: string } | undefined;
+
+    const lastRunAt =
+      existing?.value_json && /^\d+$/.test(existing.value_json)
+        ? Number(existing.value_json)
+        : 0;
+
+    if (existing && lastRunAt > claimThreshold) {
+      return { ran: false, deletedCount: 0 };
+    }
+
+    db.prepare(
+      `INSERT INTO site_config (key, value_json, updated_at)
+       VALUES ('rate_limits_last_cleanup_at', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         value_json = excluded.value_json,
+         updated_at = excluded.updated_at`
+    ).run(String(safeNow), nowIso);
+
+    const res = db
+      .prepare(`DELETE FROM rate_limits WHERE updated_at <= ?`)
+      .run(expiryCutoff);
+
+    return { ran: true, deletedCount: Number(res.changes ?? 0) };
   });
 }
 

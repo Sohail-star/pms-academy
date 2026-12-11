@@ -63,6 +63,9 @@ export type DeletableEntityTable =
   | 'gallery_items'
   | 'contact_inquiries';
 
+export const RATE_LIMIT_MAX_WINDOW_MS = 15 * 60 * 1000; // 15 minutes (covers auth 15m and public 10m windows)
+export const RATE_LIMIT_CLEANUP_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes per throttled cleanup cycle
+
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }

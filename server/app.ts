@@ -6,6 +6,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import {
   SESSION_COOKIE_NAME,
   SESSION_TTL_MS,
+  buildContentSecurityPolicy,
   checkAuthRateLimit,
   checkPublicRateLimit,
   clearSessionCookie,
@@ -224,7 +225,16 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   app.disable('x-powered-by');
   app.set('etag', false);
 
+  const isPreviewIframeRuntime =
+    Boolean(options.mountVite) ||
+    (Boolean(process.env.K_SERVICE?.trim()) && !process.env.VERCEL?.trim());
+  const cspHeaderValue = buildContentSecurityPolicy({
+    isDevVite: Boolean(options.mountVite),
+    allowPreviewFraming: isPreviewIframeRuntime,
+  });
+
   app.use((_req, res, next) => {
+    res.setHeader('Content-Security-Policy', cspHeaderValue);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     next();

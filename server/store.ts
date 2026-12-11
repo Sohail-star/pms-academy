@@ -13,28 +13,32 @@ import type {
   SuccessStory,
   WebsiteControls,
 } from '../src/types/academy.ts';
-import type {
-  AboutUpdatePatch,
-  AcademyStoreData,
-  AdminAuthSnapshot,
-  AdminSessionRecord,
-  AdmissionUpdatePatch,
-  CourseUpdatePatch,
-  DeletableEntityTable,
-  GalleryUpdatePatch,
-  HomepageUpdatePatch,
-  InquiryUpdatePatch,
-  ProjectUpdatePatch,
-  PublicAdmissionCreateInput,
-  PublicAdmissionCreateResult,
-  PublicInquiryCreateResult,
-  PublicReviewCreateResult,
-  ReviewUpdatePatch,
-  StoryUpdatePatch,
-  SuperAdminAccount,
+import {
+  type AboutUpdatePatch,
+  type AcademyStoreData,
+  type AdminAuthSnapshot,
+  type AdminSessionRecord,
+  type AdmissionUpdatePatch,
+  type CourseUpdatePatch,
+  type DeletableEntityTable,
+  type GalleryUpdatePatch,
+  type HomepageUpdatePatch,
+  type InquiryUpdatePatch,
+  type ProjectUpdatePatch,
+  type PublicAdmissionCreateInput,
+  type PublicAdmissionCreateResult,
+  type PublicInquiryCreateResult,
+  type PublicReviewCreateResult,
+  type ReviewUpdatePatch,
+  type StoryUpdatePatch,
+  type SuperAdminAccount,
+  RATE_LIMIT_CLEANUP_INTERVAL_MS,
+  RATE_LIMIT_MAX_WINDOW_MS,
 } from './db-defaults.ts';
 import {
   checkPostgresHealth,
+  cleanupExpiredRateLimitsIfDueInPg,
+  cleanupExpiredRateLimitsInPg,
   createAdminReviewInPg,
   createAdminSessionInPg,
   createCourseInPg,
@@ -629,7 +633,91 @@ export async function deleteRecordFromStore(
   return sqlite.deleteRecordByIdFromDb(db, table, id);
 }
 
+export async function cleanupExpiredRateLimitsInStore(
+  maxAgeMs: number = RATE_LIMIT_MAX_WINDOW_MS,
+  now: number = Date.now()
+): Promise<number> {
+  if (isPostgresConfigured()) {
+    return cleanupExpiredRateLimitsInPg(maxAgeMs, now);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.cleanupExpiredRateLimitsInDb(db, maxAgeMs, now);
+}
+
+export async function cleanupExpiredRateLimitsIfDueInStore(
+  intervalMs: number = RATE_LIMIT_CLEANUP_INTERVAL_MS,
+  maxAgeMs: number = RATE_LIMIT_MAX_WINDOW_MS,
+  now: number = Date.now()
+): Promise<{ ran: boolean; deletedCount: number }> {
+  if (isPostgresConfigured()) {
+    return cleanupExpiredRateLimitsIfDueInPg(intervalMs, maxAgeMs, now);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.cleanupExpiredRateLimitsIfDueInDb(db, intervalMs, maxAgeMs, now);
+}
+
+const VERCEL_REQUEST_CONTEXT_SYMBOL = Symbol.for('@vercel/request-context');
+let lastCleanupTriggerAt = 0;
+let cleanupInFlightPromise: Promise<{ ran: boolean; deletedCount: number }> | null = null;
+
+function registerVercelWaitUntil(promise: Promise<unknown>): void {
+  try {
+    const store = globalThis as Record<PropertyKey, unknown>;
+    const ctxContainer = store[VERCEL_REQUEST_CONTEXT_SYMBOL] as
+      | { get?: () => { waitUntil?: (p: Promise<unknown>) => void } | undefined }
+      | undefined;
+    const waitUntil = ctxContainer?.get?.()?.waitUntil;
+    if (typeof waitUntil === 'function') {
+      waitUntil(promise);
+    }
+  } catch {
+    // Non-fatal outside Vercel serverless runtime
+  }
+}
+
+export function scheduleExpiredRateLimitCleanup(options?: {
+  intervalMs?: number;
+  maxAgeMs?: number;
+  now?: number;
+}): boolean {
+  const intervalMs = Math.max(1000, Math.floor(options?.intervalMs ?? RATE_LIMIT_CLEANUP_INTERVAL_MS));
+  const maxAgeMs = Math.max(1000, Math.floor(options?.maxAgeMs ?? RATE_LIMIT_MAX_WINDOW_MS));
+  const now = Math.floor(options?.now ?? Date.now());
+
+  if (cleanupInFlightPromise || now - lastCleanupTriggerAt < intervalMs) {
+    return false;
+  }
+
+  lastCleanupTriggerAt = now;
+
+  const task = Promise.resolve()
+    .then(() => cleanupExpiredRateLimitsIfDueInStore(intervalMs, maxAgeMs, now))
+    .catch(() => ({ ran: false, deletedCount: 0 }))
+    .finally(() => {
+      if (cleanupInFlightPromise === task) {
+        cleanupInFlightPromise = null;
+      }
+    });
+
+  cleanupInFlightPromise = task;
+  registerVercelWaitUntil(task);
+  return true;
+}
+
+export async function waitForPendingRateLimitCleanup(): Promise<void> {
+  if (cleanupInFlightPromise) {
+    await cleanupInFlightPromise;
+  }
+}
+
+export function resetRateLimitCleanupStateForTests(): void {
+  lastCleanupTriggerAt = 0;
+}
+
 export async function shutdownDatabase(): Promise<void> {
+  await waitForPendingRateLimitCleanup();
   if (isPostgresConfigured()) {
     await shutdownPostgres();
     return;

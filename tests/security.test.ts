@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import type { Request } from 'express';
+import { DatabaseSync } from 'node:sqlite';
+import type { Request, Response } from 'express';
+import type { NeonSqlClient } from '../server/postgres.ts';
 
 // Ensure tests run completely isolated from PostgreSQL / production / staging
 const ENV_KEYS_TO_ISOLATE = [
@@ -638,6 +640,30 @@ describe('HTTP rate limiting cannot be bypassed via spoofed headers', async () =
       body: JSON.stringify({}),
     });
     assert.equal(logoutOk.status, 200);
+    assert.deepEqual(logoutOk.headers.getSetCookie(), [
+      'pms_super_admin_session=; Path=/; HttpOnly; Max-Age=0; SameSite=Lax',
+    ]);
+
+    // Subsequent GET /api/admin/bootstrap, GET /api/admin/auth/me, GET /api/admin/auth/status, and mutations reflect logged-out state
+    const bootstrapAfterLogout = await fetch(`${baseUrl}/api/admin/bootstrap`, {
+      headers: { cookie: sessionCookie },
+    });
+    assert.equal(bootstrapAfterLogout.status, 401);
+
+    const meAfterLogout = await fetch(`${baseUrl}/api/admin/auth/me`, {
+      headers: { cookie: sessionCookie },
+    });
+    assert.equal(meAfterLogout.status, 401);
+
+    const statusAfterLogout = await fetch(`${baseUrl}/api/admin/auth/status`, {
+      headers: { cookie: sessionCookie },
+    });
+    assert.equal(statusAfterLogout.status, 200);
+    assert.deepEqual(await statusAfterLogout.json(), {
+      authenticated: false,
+      email: null,
+      setupRequired: false,
+    });
 
     // Subsequent mutation with logged-out cookie returns 401
     const afterLogout = await fetch(`${baseUrl}/api/admin/courses/${createdCourse.id}`, {
@@ -650,6 +676,119 @@ describe('HTTP rate limiting cannot be bypassed via spoofed headers', async () =
       },
     });
     assert.equal(afterLogout.status, 401);
+  });
+
+  it('clears cookies with production HTTPS Set-Cookie attributes and invalidates duplicate session cookies on logout', async () => {
+    const { resetAuthRateLimit, clearSessionCookie } = await import('../server/security.ts');
+    await resetAuthRateLimit('127.0.0.1');
+
+    // Verify clearSessionCookie() emits both Partitioned SameSite=None and SameSite=Lax Secure clearing headers under HTTPS
+    const recordedSetCookies: Array<string | string[]> = [];
+    const mockHttpsRes = {
+      setHeader(name: string, value: string | string[]) {
+        if (name.toLowerCase() === 'set-cookie') {
+          recordedSetCookies.push(value);
+        }
+      },
+    } as unknown as Response;
+
+    withEnv({ VERCEL: '1', K_SERVICE: undefined, TRUST_PROXY: undefined }, () => {
+      const mockHttpsReq = createMockRequest({
+        secure: true,
+        headers: {
+          host: 'pms-academy.vercel.app',
+          'x-forwarded-proto': 'https',
+        },
+      });
+      clearSessionCookie(mockHttpsReq, mockHttpsRes);
+    });
+
+    assert.equal(recordedSetCookies.length, 1);
+    assert.deepEqual(recordedSetCookies[0], [
+      'pms_super_admin_session=; Path=/; HttpOnly; Max-Age=0; SameSite=None; Secure; Partitioned',
+      'pms_super_admin_session=; Path=/; HttpOnly; Max-Age=0; SameSite=Lax; Secure',
+    ]);
+
+    // Log in twice to simulate two active/duplicate session cookies
+    const loginHeaders = {
+      'content-type': 'application/json',
+      'x-requested-with': 'XMLHttpRequest',
+      origin: baseUrl,
+    };
+    const loginBody = JSON.stringify({
+      email: 'security-test-admin@example.com',
+      password: 'StrongPassword123!',
+    });
+
+    const login1 = await fetch(`${baseUrl}/api/admin/auth/login`, {
+      method: 'POST',
+      headers: loginHeaders,
+      body: loginBody,
+    });
+    assert.equal(login1.status, 200);
+    const cookie1 = (login1.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(cookie1.startsWith('pms_super_admin_session='));
+
+    const login2 = await fetch(`${baseUrl}/api/admin/auth/login`, {
+      method: 'POST',
+      headers: loginHeaders,
+      body: loginBody,
+    });
+    assert.equal(login2.status, 200);
+    const cookie2 = (login2.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(cookie2.startsWith('pms_super_admin_session='));
+    assert.notEqual(cookie1, cookie2);
+
+    // Confirm both cookies are valid before logout
+    assert.equal((await fetch(`${baseUrl}/api/admin/auth/me`, { headers: { cookie: cookie1 } })).status, 200);
+    assert.equal((await fetch(`${baseUrl}/api/admin/auth/me`, { headers: { cookie: cookie2 } })).status, 200);
+
+    // Logout with duplicate pms_super_admin_session cookies over proxied HTTPS
+    process.env.TRUST_PROXY = '1';
+    try {
+      const httpsLogout = await fetch(`${baseUrl}/api/admin/auth/logout`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-requested-with': 'XMLHttpRequest',
+          'x-forwarded-host': 'pms-academy.vercel.app',
+          'x-forwarded-proto': 'https',
+          origin: 'https://pms-academy.vercel.app',
+          cookie: `${cookie1}; ${cookie2}`,
+        },
+        body: JSON.stringify({}),
+      });
+      assert.equal(httpsLogout.status, 200);
+      assert.deepEqual(httpsLogout.headers.getSetCookie(), [
+        'pms_super_admin_session=; Path=/; HttpOnly; Max-Age=0; SameSite=None; Secure; Partitioned',
+        'pms_super_admin_session=; Path=/; HttpOnly; Max-Age=0; SameSite=Lax; Secure',
+      ]);
+    } finally {
+      delete process.env.TRUST_PROXY;
+    }
+
+    // Verify BOTH duplicate session cookies are invalidated after logout
+    for (const staleCookie of [cookie1, cookie2]) {
+      const bootstrapRes = await fetch(`${baseUrl}/api/admin/bootstrap`, {
+        headers: { cookie: staleCookie },
+      });
+      assert.equal(bootstrapRes.status, 401);
+
+      const meRes = await fetch(`${baseUrl}/api/admin/auth/me`, {
+        headers: { cookie: staleCookie },
+      });
+      assert.equal(meRes.status, 401);
+
+      const statusRes = await fetch(`${baseUrl}/api/admin/auth/status`, {
+        headers: { cookie: staleCookie },
+      });
+      assert.equal(statusRes.status, 200);
+      assert.deepEqual(await statusRes.json(), {
+        authenticated: false,
+        email: null,
+        setupRequired: false,
+      });
+    }
   });
 
   it('emits a single restrictive Content-Security-Policy header on API responses without duplicates', async () => {
@@ -781,6 +920,130 @@ describe('Content Security Policy (CSP) configuration, Vercel parity, and HTML s
       } finally {
         await new Promise<void>((resolve) => staticServer.close(() => resolve()));
       }
+    }
+  });
+});
+
+describe('PostgreSQL session deletion and auth snapshot validation (mocked Neon client)', async () => {
+  const { deleteAdminSessionFromPg, getAdminAuthSnapshotFromPg } = await import(
+    '../server/postgres.ts'
+  );
+  const { hashSessionToken } = await import('../server/security.ts');
+
+  it('deletes only the targeted session token hash in PostgreSQL and rejects subsequent auth lookups', async () => {
+    const mem = new DatabaseSync(':memory:');
+    mem.exec(`
+      CREATE TABLE admin_users (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE admin_sessions (
+        token_hash TEXT PRIMARY KEY,
+        admin_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+    `);
+
+    const now = Date.now();
+    const future = now + 12 * 60 * 60 * 1000;
+    const tokenHashA = hashSessionToken('raw-token-session-a');
+    const tokenHashB = hashSessionToken('raw-token-session-b');
+
+    mem
+      .prepare(
+        `INSERT INTO admin_users (id, email, password_hash, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run('super-admin-1', 'admin@example.com', 'scrypt:salt:hash', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+
+    mem
+      .prepare(
+        `INSERT INTO admin_sessions (token_hash, admin_id, created_at, expires_at)
+         VALUES (?, ?, ?, ?)`
+      )
+      .run(tokenHashA, 'super-admin-1', now, future);
+
+    mem
+      .prepare(
+        `INSERT INTO admin_sessions (token_hash, admin_id, created_at, expires_at)
+         VALUES (?, ?, ?, ?)`
+      )
+      .run(tokenHashB, 'super-admin-1', now, future);
+
+    const recordedDeletes: Array<{ text: string; params: unknown[] }> = [];
+
+    const mockSql = {
+      async query(text: string, params: unknown[] = []) {
+        const normalized = text.replace(/\s+/g, ' ').trim();
+        if (normalized.startsWith('SELECT COUNT(*) AS cnt FROM admin_users')) {
+          const row = mem.prepare(`SELECT COUNT(*) AS cnt FROM admin_users`).get() as { cnt: number };
+          return { rows: [{ cnt: String(row.cnt) }], rowCount: 1 };
+        }
+        if (normalized.includes('FROM admin_users ORDER BY created_at ASC LIMIT 1')) {
+          const rows = mem
+            .prepare(`SELECT id, email, password_hash, created_at, updated_at FROM admin_users ORDER BY created_at ASC LIMIT 1`)
+            .all();
+          return { rows, rowCount: rows.length };
+        }
+        if (normalized.includes('FROM admin_sessions WHERE token_hash = $1 AND admin_id = $2 AND expires_at > $3')) {
+          const rows = mem
+            .prepare(
+              `SELECT token_hash, admin_id, expires_at
+               FROM admin_sessions
+               WHERE token_hash = ? AND admin_id = ? AND expires_at > ?
+               LIMIT 1`
+            )
+            .all(String(params[0]), String(params[1]), Number(params[2]));
+          return { rows, rowCount: rows.length };
+        }
+        if (normalized.startsWith('DELETE FROM admin_sessions WHERE token_hash = $1')) {
+          recordedDeletes.push({ text: normalized, params });
+          const res = mem
+            .prepare(`DELETE FROM admin_sessions WHERE token_hash = ?`)
+            .run(String(params[0]));
+          return { rows: [], rowCount: Number(res.changes ?? 0) };
+        }
+        throw new Error(`Unexpected SQL in mocked PostgreSQL session test: ${normalized}`);
+      },
+    } as unknown as NeonSqlClient;
+
+    try {
+      // Before logout: both sessions authenticate
+      const beforeA = await getAdminAuthSnapshotFromPg(mockSql, tokenHashA);
+      assert.equal(beforeA.authenticated, true);
+      assert.equal(beforeA.email, 'admin@example.com');
+      assert.equal(beforeA.sessionTokenHash, tokenHashA);
+
+      const beforeB = await getAdminAuthSnapshotFromPg(mockSql, tokenHashB);
+      assert.equal(beforeB.authenticated, true);
+      assert.equal(beforeB.sessionTokenHash, tokenHashB);
+
+      // Logout session A
+      await deleteAdminSessionFromPg(mockSql, tokenHashA);
+      assert.equal(recordedDeletes.length, 1);
+      assert.equal(recordedDeletes[0].text, 'DELETE FROM admin_sessions WHERE token_hash = $1');
+      assert.deepEqual(recordedDeletes[0].params, [tokenHashA]);
+
+      // Session A is rejected while session B remains active
+      const afterA = await getAdminAuthSnapshotFromPg(mockSql, tokenHashA);
+      assert.equal(afterA.authenticated, false);
+      assert.equal(afterA.email, null);
+      assert.equal(afterA.sessionTokenHash, null);
+
+      const afterBStillActive = await getAdminAuthSnapshotFromPg(mockSql, tokenHashB);
+      assert.equal(afterBStillActive.authenticated, true);
+
+      // Logout session B
+      await deleteAdminSessionFromPg(mockSql, tokenHashB);
+      const afterB = await getAdminAuthSnapshotFromPg(mockSql, tokenHashB);
+      assert.equal(afterB.authenticated, false);
+      assert.equal(afterB.sessionTokenHash, null);
+    } finally {
+      mem.close();
     }
   });
 });

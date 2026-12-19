@@ -13,6 +13,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
+    "test:pg": "node --import tsx --test tests/integration/postgres-integration.test.ts",
     "migrate:neon": "tsx scripts/migrate-sqlite-to-neon.ts"
   },
   "dependencies": {
@@ -45,6 +46,14 @@
   "overrides": {
     "@vercel/cli-config": {
       "zod": "^4.6.6"
+    },
+    "@vercel/node": {
+      "@vercel/nft": "^1.11.23",
+      "path-to-regexp": "6.3.0",
+      "undici": "^6.29.2"
+    },
+    "@vercel/static-config": {
+      "ajv": "^8.20.0"
     }
   }
 }

@@ -4,10 +4,13 @@ import path from 'node:path';
 import { del, put } from '@vercel/blob';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import {
+  HSTS_HEADER_VALUE,
+  PERMISSIONS_POLICY_VALUE,
   SESSION_COOKIE_NAME,
   SESSION_TTL_MS,
   buildContentSecurityPolicy,
   checkAuthRateLimit,
+  checkPasswordChangeRateLimit,
   checkPublicRateLimit,
   clearSessionCookie,
   createSessionToken,
@@ -19,11 +22,13 @@ import {
   hashSessionToken,
   isSafeMediaUrl,
   isSafeNavigationHref,
+  isScopedAcademyBlobUrl,
   isValidEmail,
   isValidOptionalHttpUrl,
-  isVercelBlobUrl,
   resetAuthRateLimit,
+  resetPasswordChangeRateLimit,
   setSessionCookie,
+  shouldSendHstsHeader,
   verifyCsrf,
   verifyPassword,
 } from './security.ts';
@@ -56,6 +61,7 @@ import {
   readInquiryByIdFromStore,
   readProjectByIdFromStore,
   readProjectsFromStore,
+  readReviewByIdFromStore,
   readReviewsFromStore,
   readSiteSettingsFromStore,
   readStore,
@@ -124,6 +130,7 @@ import type {
 } from '../src/types/academy.ts';
 
 interface AdminRequest extends Request {
+  adminId?: string;
   adminEmail?: string;
   sessionTokenHash?: string;
 }
@@ -132,6 +139,8 @@ export interface CreateAppOptions {
   mountVite?: boolean;
   serveStatic?: boolean;
   httpServer?: import('node:http').Server;
+  updateAdminPassword?: typeof updateAdminPasswordInStore;
+  deleteBlob?: typeof del;
 }
 
 const IMAGE_MIME_BY_EXT: Record<'.png' | '.jpg' | '.gif' | '.webp', string> = {
@@ -190,6 +199,7 @@ async function requireAdmin(req: AdminRequest, res: Response, next: NextFunction
       const tokenHash = hashSessionToken(rawToken);
       const auth = await getAuthStatusFromStore(tokenHash);
       if (auth.authenticated && auth.adminUser && auth.sessionTokenHash) {
+        req.adminId = auth.adminUser.id;
         req.adminEmail = auth.adminUser.email;
         req.sessionTokenHash = auth.sessionTokenHash;
         next();
@@ -221,6 +231,8 @@ function requireJsonObjectBody(req: Request, res: Response, next: NextFunction):
 
 export async function createApp(options: CreateAppOptions = {}): Promise<express.Express> {
   const app = express();
+  const updateAdminPassword = options.updateAdminPassword ?? updateAdminPasswordInStore;
+  const deleteBlob = options.deleteBlob ?? del;
 
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -234,10 +246,14 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     allowPreviewFraming: isPreviewIframeRuntime,
   });
 
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader('Content-Security-Policy', cspHeaderValue);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', PERMISSIONS_POLICY_VALUE);
+    if (shouldSendHstsHeader(req)) {
+      res.setHeader('Strict-Transport-Security', HSTS_HEADER_VALUE);
+    }
     next();
   });
 
@@ -248,35 +264,107 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     next();
   });
 
-  app.use((req, _res, next) => {
+  const isUploadRequestPath = (rawPath: string): boolean => {
+    let decoded = rawPath;
+    try {
+      decoded = decodeURIComponent(rawPath);
+    } catch {
+      decoded = rawPath;
+    }
+    return /^\/api\/admin\/upload\/?$/i.test(decoded);
+  };
+
+  const MAX_RAW_UPLOAD_BYTES = Math.floor(4.2 * 1024 * 1024);
+  const MAX_JSON_UPLOAD_BYTES = Math.floor(4.4 * 1024 * 1024);
+
+  const normalizePreParsedJsonBody = (req: Request): void => {
     const reqWithBodyFlag = req as Request & { _body?: boolean };
-    if (req.body !== undefined && !reqWithBodyFlag._body) {
-      if (typeof req.body === 'string') {
-        const ct = (req.headers['content-type'] || '').toLowerCase();
-        if (ct.includes('application/json')) {
-          try {
-            req.body = req.body.trim() ? JSON.parse(req.body) : {};
-          } catch {
-            // Leave raw string so route validation rejects malformed JSON with 400
-          }
+    if (req.body === undefined || reqWithBodyFlag._body) return;
+    if (typeof req.body === 'string') {
+      const ct = (req.headers['content-type'] || '').toLowerCase();
+      if (ct.includes('application/json')) {
+        try {
+          req.body = req.body.trim() ? JSON.parse(req.body) : {};
+        } catch {
+          // Leave raw string so route validation rejects malformed JSON with 400
         }
       }
+    }
+    reqWithBodyFlag._body = true;
+  };
+
+  const parsePreParsedUploadBody = (req: Request, res: Response, next: NextFunction): void => {
+    const reqWithBodyFlag = req as Request & { _body?: boolean };
+    if (req.body === undefined || reqWithBodyFlag._body) {
+      next();
+      return;
+    }
+    if (Buffer.isBuffer(req.body)) {
+      const ct = (req.headers['content-type'] || '').toLowerCase();
+      if (ct.includes('application/json')) {
+        if (req.body.length > MAX_JSON_UPLOAD_BYTES) {
+          res.status(413).json({ error: 'Request payload is too large.' });
+          return;
+        }
+        try {
+          const text = req.body.toString('utf8');
+          req.body = text.trim() ? JSON.parse(text) : {};
+        } catch {
+          res.status(400).json({ error: 'Invalid JSON upload request body.' });
+          return;
+        }
+        reqWithBodyFlag._body = true;
+        next();
+        return;
+      }
+      if (req.body.length > MAX_RAW_UPLOAD_BYTES) {
+        res.status(413).json({ error: 'Request payload is too large.' });
+        return;
+      }
       reqWithBodyFlag._body = true;
+      next();
+      return;
+    }
+    if (typeof req.body === 'string') {
+      const byteLength = Buffer.byteLength(req.body, 'utf8');
+      if (byteLength > MAX_JSON_UPLOAD_BYTES) {
+        res.status(413).json({ error: 'Request payload is too large.' });
+        return;
+      }
+      normalizePreParsedJsonBody(req);
+      next();
+      return;
+    }
+    // Already-parsed object on Vercel serverless runtime
+    try {
+      if (Buffer.byteLength(JSON.stringify(req.body), 'utf8') > MAX_JSON_UPLOAD_BYTES) {
+        res.status(413).json({ error: 'Request payload is too large.' });
+        return;
+      }
+    } catch {
+      res.status(400).json({ error: 'Invalid upload request body.' });
+      return;
+    }
+    reqWithBodyFlag._body = true;
+    next();
+  };
+
+  // Defer pre-parsed body normalization & JSON parsing on upload endpoints so auth & CSRF always run first.
+  app.use((req, _res, next) => {
+    if (!isUploadRequestPath(req.path)) {
+      normalizePreParsedJsonBody(req);
     }
     next();
   });
 
-  // Upload endpoint accepts either raw binary image streams (staying well under Vercel's 4.5MB limit)
-  // or JSON base64 payloads for local/API compatibility.
-  app.use(
-    '/api/admin/upload',
-    express.raw({
-      type: ['application/octet-stream', 'image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif'],
-      limit: '4.2mb',
-    }),
-    express.json({ limit: '6mb' })
-  );
-  app.use(express.json({ limit: '1mb' }));
+  const globalJsonParser = express.json({ limit: '1mb' });
+  app.use((req, res, next) => {
+    if (isUploadRequestPath(req.path)) {
+      next();
+      return;
+    }
+    globalJsonParser(req, res, next);
+  });
 
   // Serve local uploaded files when not running in Vercel serverless runtime
   if (!process.env.VERCEL) {
@@ -580,6 +668,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         res.status(400).json({ error: 'Selected course is not available.' });
         return;
       }
+      if (outcome.status === 'duplicate') {
+        res.status(409).json({
+          error: 'An admission application for this course was already submitted today with these contact details.',
+        });
+        return;
+      }
 
       res.status(201).json(outcome.record);
     } catch (err) {
@@ -630,6 +724,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         res.status(403).json({ error: 'Student review submissions are currently paused by the administrator.' });
         return;
       }
+      if (outcome.status === 'duplicate') {
+        res.status(409).json({
+          error: 'This review has already been submitted.',
+        });
+        return;
+      }
 
       res.status(201).json({
         id: outcome.record.id,
@@ -674,6 +774,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
       if (outcome.status === 'disabled') {
         res.status(403).json({ error: 'Contact form submissions are currently paused by the administrator.' });
+        return;
+      }
+      if (outcome.status === 'duplicate') {
+        res.status(409).json({
+          error: 'This inquiry has already been submitted today.',
+        });
         return;
       }
 
@@ -859,6 +965,15 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   app.post('/api/admin/auth/password', requireAdmin, requireCsrf, requireJsonObjectBody, async (req: AdminRequest, res, next) => {
     try {
+      const ip = getClientIp(req);
+      const adminId = req.adminId || req.adminEmail || 'super-admin';
+      const limit = await checkPasswordChangeRateLimit(adminId, ip);
+      if (!limit.allowed) {
+        res.setHeader('Retry-After', String(limit.retryAfterSec));
+        res.status(429).json({ error: 'Too many password change attempts. Please wait 15 minutes and try again.' });
+        return;
+      }
+
       const body = req.body as Record<string, unknown>;
       const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
       const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
@@ -874,10 +989,29 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         return;
       }
 
-      const nextHash = await hashPassword(newPassword);
-      await updateAdminPasswordInStore(auth.adminUser.id, nextHash, req.sessionTokenHash);
+      if (newPassword === currentPassword) {
+        res.status(400).json({ error: 'New password must be different from your current password.' });
+        return;
+      }
 
-      res.json({ ok: true });
+      const nextHash = await hashPassword(newPassword);
+      const { rawToken, tokenHash } = createSessionToken();
+      const now = Date.now();
+      const updated = await updateAdminPassword(auth.adminUser.id, nextHash, undefined, {
+        tokenHash,
+        adminId: auth.adminUser.id,
+        createdAt: now,
+        expiresAt: now + SESSION_TTL_MS,
+      });
+
+      if (!updated) {
+        res.status(401).json({ error: 'Admin account not found or session is no longer valid.' });
+        return;
+      }
+
+      await resetPasswordChangeRateLimit(adminId, ip);
+      setSessionCookie(req, res, rawToken, SESSION_TTL_MS);
+      res.json({ ok: true, sessionRotated: true });
     } catch (err) {
       next(err);
     }
@@ -907,8 +1041,19 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  // Secure image upload (supports Vercel Blob in production and local disk in development)
-  app.post('/api/admin/upload', requireAdmin, requireCsrf, async (req, res, next) => {
+  // Secure image upload (supports Vercel Blob in production and local disk in development).
+  // Enforce admin auth and CSRF before parsing upload bodies, capped strictly below Vercel's 4.5MB ceiling.
+  app.post(
+    '/api/admin/upload',
+    requireAdmin,
+    requireCsrf,
+    parsePreParsedUploadBody,
+    express.raw({
+      type: ['application/octet-stream', 'image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif'],
+      limit: '4.2mb',
+    }),
+    express.json({ limit: '4.4mb' }),
+    async (req, res, next) => {
     try {
       let buffer: Buffer;
 
@@ -982,12 +1127,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         return;
       }
 
-      if (isVercelBlobUrl(url)) {
+      if (isScopedAcademyBlobUrl(url)) {
         if (!isBlobConfigured(req)) {
           res.status(503).json({ error: 'Vercel Blob storage is not configured.' });
           return;
         }
-        await del(url, getBlobAuthOptions(req));
+        await deleteBlob(url, getBlobAuthOptions(req));
         res.json({ ok: true });
         return;
       }
@@ -1690,6 +1835,20 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
+  app.get('/api/admin/reviews/:id', requireAdmin, async (req, res, next) => {
+    try {
+      const id = sanitizeString(req.params.id, 80);
+      const review = await readReviewByIdFromStore(id);
+      if (!review) {
+        res.status(404).json({ error: 'Review not found.' });
+        return;
+      }
+      res.json(review);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.post('/api/admin/reviews', requireAdmin, requireCsrf, requireJsonObjectBody, async (req, res, next) => {
     try {
       const body = req.body as Partial<StudentReview>;
@@ -1707,7 +1866,16 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       }
 
       const status: ReviewModerationStatus = body.status || 'approved';
-      const published = typeof body.published === 'boolean' ? body.published : status === 'approved';
+      if (status !== 'approved' && body.published === true) {
+        res.status(400).json({ error: 'Only approved reviews can be published.' });
+        return;
+      }
+      const published =
+        status === 'approved'
+          ? typeof body.published === 'boolean'
+            ? body.published
+            : true
+          : false;
       const formattedDate =
         sanitizeString(body.reviewDate, 60) ||
         new Date().toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
@@ -1743,6 +1911,17 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         return;
       }
 
+      const existing = await readReviewByIdFromStore(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Review not found.' });
+        return;
+      }
+      const effectiveStatus: ReviewModerationStatus = body.status ?? existing.status;
+      if (effectiveStatus !== 'approved' && body.published === true) {
+        res.status(400).json({ error: 'Only approved reviews can be published.' });
+        return;
+      }
+
       const nextName =
         typeof body.studentName === 'string' && body.studentName.trim()
           ? sanitizeString(body.studentName, 120)
@@ -1759,7 +1938,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           : {}),
         ...(typeof body.featured === 'boolean' ? { featured: body.featured } : {}),
         ...(body.status !== undefined ? { status: body.status } : {}),
-        ...(typeof body.published === 'boolean' ? { published: body.published } : {}),
+        ...(effectiveStatus !== 'approved'
+          ? { published: false }
+          : typeof body.published === 'boolean'
+            ? { published: body.published }
+            : {}),
       };
 
       const updated = await updateReviewInStore(id, patch);
@@ -1969,7 +2152,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       const patch: InquiryUpdatePatch = {
         ...(status ? { status } : {}),
         ...(hasReply ? { adminReply: cleanReply || null } : {}),
-        ...(hasReply && cleanReply ? { repliedAt: new Date().toISOString().split('T')[0] } : {}),
+        ...(hasReply
+          ? { repliedAt: cleanReply ? new Date().toISOString().split('T')[0] : null }
+          : {}),
       };
       const updated = await updateInquiryInStore(id, patch);
       if (!updated) {

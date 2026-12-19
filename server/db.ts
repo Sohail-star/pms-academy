@@ -910,6 +910,13 @@ export function readReviewsFromDb(db: DatabaseSync): StudentReview[] {
   return rows.map(mapDbReviewRow);
 }
 
+export function readReviewByIdFromDb(db: DatabaseSync, id: string): StudentReview | null {
+  const row = db.prepare(`SELECT * FROM student_reviews WHERE id = ? LIMIT 1`).get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapDbReviewRow(row) : null;
+}
+
 export function readGalleryFromDb(db: DatabaseSync): GalleryItem[] {
   const rows = db
     .prepare(`SELECT * FROM gallery_items ORDER BY sort_order ASC`)
@@ -995,6 +1002,27 @@ export function createPublicAdmissionInDb(
       return { status: 'course_unavailable' } as const;
     }
 
+    const normalizedEmail = input.email.trim().toLowerCase();
+    const normalizedPhoneDigits = input.whatsappNumber.replace(/\D/g, '');
+    const activeSameDay = db
+      .prepare(
+        `SELECT email, whatsapp_number
+         FROM admissions
+         WHERE course_id = ?
+           AND submitted_at = ?
+           AND status NOT IN ('Rejected', 'Archived')`
+      )
+      .all(courseRow.id, input.submittedAt) as Array<{ email: string; whatsapp_number: string }>;
+    const isDuplicate = activeSameDay.some(
+      (row) =>
+        row.email.trim().toLowerCase() === normalizedEmail ||
+        (normalizedPhoneDigits.length > 0 &&
+          row.whatsapp_number.replace(/\D/g, '') === normalizedPhoneDigits)
+    );
+    if (isDuplicate) {
+      return { status: 'duplicate' } as const;
+    }
+
     const nextSortOrderRow = db
       .prepare(`SELECT COALESCE(MIN(sort_order) - 1, 0) AS next_sort FROM admissions`)
       .get() as { next_sort: number };
@@ -1051,6 +1079,20 @@ export function createPublicReviewInDb(
     if (!settings.controls.showReviewsSection || !settings.allowReviewSubmissions) {
       return { status: 'disabled' } as const;
     }
+    const existingDup = db
+      .prepare(
+        `SELECT id FROM student_reviews
+         WHERE LOWER(TRIM(student_name)) = LOWER(TRIM(?))
+           AND LOWER(COALESCE(TRIM(course_name), '')) = LOWER(COALESCE(TRIM(?), ''))
+           AND LOWER(TRIM(review_text)) = LOWER(TRIM(?))
+         LIMIT 1`
+      )
+      .get(record.studentName, record.courseName ?? null, record.reviewText) as
+      | { id: string }
+      | undefined;
+    if (existingDup) {
+      return { status: 'duplicate' } as const;
+    }
     const nextSortOrder = Number(
       (
         db
@@ -1074,7 +1116,7 @@ export function createPublicReviewInDb(
       record.reviewDate,
       record.status,
       record.featured ? 1 : 0,
-      record.published ? 1 : 0
+      record.published && record.status === 'approved' ? 1 : 0
     );
     const created = db
       .prepare(`SELECT * FROM student_reviews WHERE id = ? LIMIT 1`)
@@ -1091,6 +1133,21 @@ export function createPublicInquiryInDb(
     const settings = readSiteSettingsFromDb(db);
     if (!settings.controls.showContactSection || !settings.allowContactSubmissions) {
       return { status: 'disabled' } as const;
+    }
+    const existingDup = db
+      .prepare(
+        `SELECT id FROM contact_inquiries
+         WHERE LOWER(email) = LOWER(?)
+           AND LOWER(TRIM(subject)) = LOWER(TRIM(?))
+           AND LOWER(TRIM(message)) = LOWER(TRIM(?))
+           AND submitted_at = ?
+         LIMIT 1`
+      )
+      .get(record.email, record.subject, record.message, record.submittedAt) as
+      | { id: string }
+      | undefined;
+    if (existingDup) {
+      return { status: 'duplicate' } as const;
     }
     const nextSortOrder = Number(
       (
@@ -1430,7 +1487,7 @@ export function createAdminReviewInDb(db: DatabaseSync, review: StudentReview): 
       review.reviewDate,
       review.status,
       review.featured ? 1 : 0,
-      review.published ? 1 : 0
+      review.status === 'approved' && review.published ? 1 : 0
     );
     const created = db
       .prepare(`SELECT * FROM student_reviews WHERE id = ? LIMIT 1`)
@@ -1456,15 +1513,12 @@ export function updateReviewInDb(
 
     if (patch.status !== undefined && patch.published !== undefined) {
       nextStatus = patch.status;
-      nextPublished = patch.published;
+      nextPublished = patch.status === 'approved' ? Boolean(patch.published) : false;
     } else if (patch.status !== undefined) {
       nextStatus = patch.status;
       nextPublished = patch.status === 'approved';
     } else if (patch.published !== undefined) {
-      nextPublished = patch.published;
-      if (patch.published && current.status !== 'approved') {
-        nextStatus = 'approved';
-      }
+      nextPublished = current.status === 'approved' ? Boolean(patch.published) : false;
     }
 
     const assignments: string[] = ['status = ?', 'published = ?'];
@@ -1497,10 +1551,11 @@ export function moderateReviewInDb(
   status: ReviewModerationStatus,
   published: boolean
 ): StudentReview | null {
+  const safePublished = status === 'approved' ? Boolean(published) : false;
   return runSqliteImmediate(db, () => {
     const res = db
       .prepare(`UPDATE student_reviews SET status = ?, published = ? WHERE id = ?`)
-      .run(status, published ? 1 : 0, id);
+      .run(status, safePublished ? 1 : 0, id);
     if (Number(res.changes) === 0) return null;
     const updated = db
       .prepare(`SELECT * FROM student_reviews WHERE id = ? LIMIT 1`)
@@ -1586,8 +1641,11 @@ export function updateInquiryInDb(
       if (patch.adminReply) {
         push('replied_at', patch.repliedAt ?? new Date().toISOString().split('T')[0]);
         push('status', patch.status ?? 'Reviewed');
-      } else if (patch.status !== undefined) {
-        push('status', patch.status);
+      } else {
+        push('replied_at', null);
+        if (patch.status !== undefined) {
+          push('status', patch.status);
+        }
       }
     } else if (patch.status !== undefined) {
       push('status', patch.status);
@@ -2048,7 +2106,8 @@ export function updateAdminPasswordInDb(
   db: DatabaseSync,
   adminId: string,
   nextPasswordHash: string,
-  keepTokenHash?: string
+  keepTokenHash?: string,
+  nextSession?: AdminSessionRecord
 ): boolean {
   const nowIso = new Date().toISOString();
   db.exec('BEGIN IMMEDIATE');
@@ -2060,7 +2119,13 @@ export function updateAdminPasswordInDb(
       db.exec('ROLLBACK');
       return false;
     }
-    if (keepTokenHash) {
+    if (nextSession) {
+      db.prepare(`DELETE FROM admin_sessions WHERE admin_id = ?`).run(adminId);
+      db.prepare(
+        `INSERT INTO admin_sessions (token_hash, admin_id, created_at, expires_at)
+         VALUES (?, ?, ?, ?)`
+      ).run(nextSession.tokenHash, adminId, nextSession.createdAt, nextSession.expiresAt);
+    } else if (keepTokenHash) {
       db.prepare(`DELETE FROM admin_sessions WHERE admin_id = ? AND token_hash != ?`).run(
         adminId,
         keepTokenHash

@@ -69,6 +69,7 @@ import {
   readInquiryByIdFromPg,
   readProjectByIdFromPg,
   readProjectsFromPg,
+  readReviewByIdFromPg,
   readReviewsFromPg,
   readSiteSettingsFromPg,
   readStoriesFromPg,
@@ -262,6 +263,16 @@ export async function readReviewsFromStore(): Promise<StudentReview[]> {
   return sqlite.readReviewsFromDb(db);
 }
 
+export async function readReviewByIdFromStore(id: string): Promise<StudentReview | null> {
+  if (isPostgresConfigured()) {
+    const sql = await getPostgresPool();
+    return readReviewByIdFromPg(sql, id);
+  }
+  const sqlite = await loadSqliteModule();
+  const db = await sqlite.getDatabase();
+  return sqlite.readReviewByIdFromDb(db, id);
+}
+
 export async function readGalleryFromStore(): Promise<GalleryItem[]> {
   if (isPostgresConfigured()) {
     const sql = await getPostgresPool();
@@ -369,15 +380,16 @@ export async function deleteAdminSessionFromStore(tokenHash: string): Promise<vo
 export async function updateAdminPasswordInStore(
   adminId: string,
   nextPasswordHash: string,
-  keepTokenHash?: string
+  keepTokenHash?: string,
+  nextSession?: AdminSessionRecord
 ): Promise<boolean> {
   if (isPostgresConfigured()) {
     const sql = await getPostgresPool();
-    return updateAdminPasswordInPg(sql, adminId, nextPasswordHash, keepTokenHash);
+    return updateAdminPasswordInPg(sql, adminId, nextPasswordHash, keepTokenHash, nextSession);
   }
   const sqlite = await loadSqliteModule();
   const db = await sqlite.getDatabase();
-  return sqlite.updateAdminPasswordInDb(db, adminId, nextPasswordHash, keepTokenHash);
+  return sqlite.updateAdminPasswordInDb(db, adminId, nextPasswordHash, keepTokenHash, nextSession);
 }
 
 export async function createPublicAdmissionInStore(

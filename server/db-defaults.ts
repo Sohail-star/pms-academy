@@ -243,15 +243,18 @@ export interface PublicAdmissionCreateInput {
 export type PublicAdmissionCreateResult =
   | { status: 'created'; record: AdmissionApplication }
   | { status: 'disabled' }
-  | { status: 'course_unavailable' };
+  | { status: 'course_unavailable' }
+  | { status: 'duplicate' };
 
 export type PublicReviewCreateResult =
   | { status: 'created'; record: StudentReview }
-  | { status: 'disabled' };
+  | { status: 'disabled' }
+  | { status: 'duplicate' };
 
 export type PublicInquiryCreateResult =
   | { status: 'created'; record: ContactInquiry }
-  | { status: 'disabled' };
+  | { status: 'disabled' }
+  | { status: 'duplicate' };
 
 export interface CourseUpdatePatch {
   title?: string;
@@ -333,7 +336,7 @@ export interface GalleryUpdatePatch {
 export interface InquiryUpdatePatch {
   status?: ContactInquiry['status'];
   adminReply?: string | null;
-  repliedAt?: string;
+  repliedAt?: string | null;
 }
 
 export interface HomepageUpdatePatch extends Partial<HomepageContent> {

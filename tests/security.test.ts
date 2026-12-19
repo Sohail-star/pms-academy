@@ -422,7 +422,7 @@ describe('HTTP rate limiting cannot be bypassed via spoofed headers', async () =
           name: 'Rate Limit Test',
           email: 'rl@example.com',
           subject: 'Subject',
-          message: 'Testing local rate limiting against spoofed headers',
+          message: `Testing local rate limiting against spoofed headers #${i + 1}`,
         }),
       });
       assert.equal(res.status, 201, `Contact attempt ${i + 1} expected 201`);
@@ -459,7 +459,7 @@ describe('HTTP rate limiting cannot be bypassed via spoofed headers', async () =
             name: 'Proxied Client A',
             email: 'clienta@example.com',
             subject: 'Inquiry',
-            message: 'Testing rightmost proxy IP enforcement',
+            message: `Testing rightmost proxy IP enforcement #${i + 1}`,
           }),
         });
         assert.equal(res.status, 201, `Client A attempt ${i + 1} expected 201`);

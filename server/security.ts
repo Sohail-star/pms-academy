@@ -6,6 +6,8 @@ import { scheduleExpiredRateLimitCleanup } from './store.ts';
 
 export const SESSION_COOKIE_NAME = 'pms_super_admin_session';
 export const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+export const HSTS_HEADER_VALUE = 'max-age=31536000; includeSubDomains';
+export const PERMISSIONS_POLICY_VALUE = 'camera=(), microphone=(), geolocation=(), payment=(), usb=()';
 
 export interface CspOptions {
   isDevVite?: boolean;
@@ -147,6 +149,20 @@ function isRequestHttps(req: Request): boolean {
   }
   const referer = req.get('referer');
   if (referer && referer.toLowerCase().startsWith('https://')) {
+    return true;
+  }
+  return false;
+}
+
+export function shouldSendHstsHeader(req: Request): boolean {
+  if (Boolean(process.env.VERCEL?.trim())) return true;
+  if (req.secure) return true;
+  const isTrustedProxyRuntime =
+    Boolean(process.env.K_SERVICE?.trim()) || isTruthyFlag(process.env.TRUST_PROXY);
+  if (
+    isTrustedProxyRuntime &&
+    req.get('x-forwarded-proto')?.split(',')[0].trim().toLowerCase() === 'https'
+  ) {
     return true;
   }
   return false;
@@ -322,6 +338,35 @@ export async function resetAuthRateLimit(ip: string): Promise<void> {
   sqlite.reset(key);
 }
 
+export async function checkPasswordChangeRateLimit(
+  adminId: string,
+  ip: string
+): Promise<{ allowed: boolean; retryAfterSec: number }> {
+  const key = `pwd:${adminId}:${ip}`;
+  let result: { allowed: boolean; retryAfterSec: number };
+  if (isPostgresConfigured()) {
+    result = await checkRateLimitInPg(key, AUTH_WINDOW_MS, AUTH_MAX_ATTEMPTS);
+  } else {
+    const sqlite = await loadSqliteRateLimitHelpers();
+    result = sqlite.check(key, AUTH_WINDOW_MS, AUTH_MAX_ATTEMPTS);
+  }
+  scheduleExpiredRateLimitCleanup();
+  return result;
+}
+
+export async function resetPasswordChangeRateLimit(
+  adminId: string,
+  ip: string
+): Promise<void> {
+  const key = `pwd:${adminId}:${ip}`;
+  if (isPostgresConfigured()) {
+    await resetRateLimitInPg(key);
+    return;
+  }
+  const sqlite = await loadSqliteRateLimitHelpers();
+  sqlite.reset(key);
+}
+
 const PUBLIC_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
 const PUBLIC_MAX_SUBMISSIONS = 15;
 
@@ -424,14 +469,38 @@ export function isSafeMediaUrl(value: string | undefined): boolean {
   }
 }
 
-export function isVercelBlobUrl(value: string): boolean {
+const STRICT_UUID_IMAGE_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpg|webp|gif)$/i;
+const VERCEL_BLOB_HOST_RE = /^[a-z0-9-]+(?:\.public)?\.blob\.vercel-storage\.com$/i;
+
+export function isScopedAcademyBlobUrl(value: string): boolean {
   try {
     const parsed = new URL(value.trim());
-    return (
-      parsed.protocol === 'https:' &&
-      (parsed.hostname.endsWith('.public.blob.vercel-storage.com') ||
-        parsed.hostname.endsWith('.blob.vercel-storage.com'))
-    );
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.username !== '' ||
+      parsed.password !== '' ||
+      parsed.port !== '' ||
+      parsed.search !== '' ||
+      parsed.hash !== '' ||
+      !VERCEL_BLOB_HOST_RE.test(parsed.hostname)
+    ) {
+      return false;
+    }
+    if (!parsed.pathname.startsWith('/pms-academy/')) {
+      return false;
+    }
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(parsed.pathname);
+    } catch {
+      return false;
+    }
+    if (!decodedPath.startsWith('/pms-academy/') || decodedPath.includes('%')) {
+      return false;
+    }
+    const objectName = decodedPath.slice('/pms-academy/'.length);
+    return STRICT_UUID_IMAGE_RE.test(objectName);
   } catch {
     return false;
   }

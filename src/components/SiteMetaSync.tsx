@@ -15,12 +15,16 @@ function upsertMeta(attr: 'name' | 'property', key: string, content: string) {
 
 export function SiteMetaSync() {
   const { siteSettings, publicLoaded } = useAcademy();
-  const { syncDefaultTheme } = useTheme();
+  const { isDark, syncDefaultTheme } = useTheme();
 
   useEffect(() => {
     if (!publicLoaded) return;
     syncDefaultTheme(siteSettings.defaultTheme);
   }, [publicLoaded, siteSettings.defaultTheme, syncDefaultTheme]);
+
+  useEffect(() => {
+    upsertMeta('name', 'theme-color', isDark ? '#0F1829' : '#1677D2');
+  }, [isDark]);
 
   useEffect(() => {
     const title = siteSettings.seoTitle?.trim() || `${siteSettings.academyName} — ${siteSettings.tagline}`;

@@ -131,6 +131,7 @@ interface AdminRequest extends Request {
 export interface CreateAppOptions {
   mountVite?: boolean;
   serveStatic?: boolean;
+  httpServer?: import('node:http').Server;
 }
 
 const IMAGE_MIME_BY_EXT: Record<'.png' | '.jpg' | '.gif' | '.webp', string> = {
@@ -2382,14 +2383,52 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   if (options.serveStatic) {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders(res, filePath) {
+          if (filePath.endsWith(`${path.sep}sw.js`)) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            res.setHeader('Service-Worker-Allowed', '/');
+          } else if (filePath.endsWith(`${path.sep}manifest.webmanifest`)) {
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
       res.sendFile(path.resolve(distDir, 'index.html'));
     });
   } else if (options.mountVite) {
     const { createServer: createViteServer } = await import('vite');
+    const os = await import('node:os');
+    const fsSync = await import('node:fs');
+    const viteCacheDir = (() => {
+      const defaultCacheDir = path.resolve(process.cwd(), 'node_modules', '.vite');
+      const targetToCheck = fsSync.existsSync(defaultCacheDir)
+        ? defaultCacheDir
+        : path.resolve(process.cwd(), 'node_modules');
+      try {
+        fsSync.accessSync(targetToCheck, fsSync.constants.W_OK);
+        return undefined;
+      } catch {
+        return path.join(os.tmpdir(), 'pms-academy-vite-cache');
+      }
+    })();
+    const disableHmr = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      configLoader: 'native',
+      ...(viteCacheDir ? { cacheDir: viteCacheDir } : {}),
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        ...(disableHmr
+          ? { hmr: false, ws: false, watch: null }
+          : {
+              hmr: true,
+              ...(options.httpServer ? { ws: { server: options.httpServer } } : {}),
+            }),
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);

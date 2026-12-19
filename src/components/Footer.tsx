@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { useAcademy } from '../context/AcademyContext';
 import { WebsiteControls } from '../types/academy';
 import { AcademyLogo, TikTokIcon } from './AcademyVisuals';
+import { PWAInstallButton } from './PWAInstallButton';
 
 function isFooterRouteAllowed(path: string, controls: WebsiteControls): boolean {
   if (path === '/courses') return controls.showCoursesSection;
@@ -43,6 +44,7 @@ export function Footer() {
             <p className="text-sm text-[#EAF5FF]/80 leading-relaxed max-w-sm">
               {siteSettings.footerDescription}
             </p>
+            <PWAInstallButton variant="footer" />
             <div className="flex flex-wrap items-center gap-2.5 pt-1">
               {controls.showLinkedin && siteSettings.linkedinUrl && (
                 <a

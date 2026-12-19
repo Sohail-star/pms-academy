@@ -5,6 +5,7 @@ import { Link, NavLink } from 'react-router-dom';
 import { useAcademy } from '../context/AcademyContext';
 import { WebsiteControls } from '../types/academy';
 import { AcademyLogo } from './AcademyVisuals';
+import { PWAInstallButton } from './PWAInstallButton';
 import { ThemeToggleSwitch } from './ThemeToggleSwitch';
 
 function isRouteAllowedByControls(path: string, controls: WebsiteControls): boolean {
@@ -91,6 +92,7 @@ export function Navbar() {
         {/* Zone 3: Theme Toggle + Super Admin Access + Primary Action + Mobile Menu */}
         <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
           <ThemeToggleSwitch compact />
+          <PWAInstallButton variant="header" />
 
           <Link
             to={adminTarget}
@@ -171,6 +173,7 @@ export function Navbar() {
               )}
 
               <div className="pt-3 mt-2 border-t border-[#EAF5FF] dark:border-[#243652] flex flex-col gap-2.5">
+                <PWAInstallButton variant="mobile" onAction={() => setMobileOpen(false)} />
                 <Link
                   to={adminTarget}
                   onClick={() => setMobileOpen(false)}

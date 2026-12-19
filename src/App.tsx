@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { Footer } from './components/Footer';
 import { Navbar } from './components/Navbar';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { SiteMetaSync } from './components/SiteMetaSync';
 import { WhatsAppFloatingButton } from './components/WhatsAppFloatingButton';
 import { AcademyProvider } from './context/AcademyContext';
@@ -54,6 +55,7 @@ function AppShell() {
         </Routes>
       </main>
       {!isAdminRoute && <Footer />}
+      <OfflineIndicator />
       <WhatsAppFloatingButton />
     </div>
   );

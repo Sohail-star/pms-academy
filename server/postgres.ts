@@ -95,7 +95,19 @@ export function getPostgresConnectionString(): string | undefined {
   return undefined;
 }
 
+let devSqliteFallbackEnabled = false;
+
+export function enableLocalSqliteFallback(): void {
+  if (process.env.VERCEL || process.env.NODE_ENV === 'production') {
+    return;
+  }
+  devSqliteFallbackEnabled = true;
+}
+
 export function isPostgresConfigured(): boolean {
+  if (devSqliteFallbackEnabled && !process.env.VERCEL && process.env.NODE_ENV !== 'production') {
+    return false;
+  }
   return Boolean(getPostgresConnectionString());
 }
 
